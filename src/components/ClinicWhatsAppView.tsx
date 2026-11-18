@@ -20,7 +20,8 @@ export const ClinicWhatsAppView: React.FC<ClinicWhatsAppViewProps> = ({
   clinic,
   onUpdateWhatsAppNumber,
 }) => {
-  const currentNumber = clinic.whatsappDisplayNumber || clinic.phone || '';
+  const safeClinic = clinic ?? ({ name: '', phone: '', whatsappActive: false } as ClinicProfile);
+  const currentNumber = safeClinic.whatsappDisplayNumber?.trim() || safeClinic.phone?.trim() || '';
   const [editing, setEditing] = useState(false);
   const [draftNumber, setDraftNumber] = useState(currentNumber);
   const [saving, setSaving] = useState(false);
@@ -30,8 +31,8 @@ export const ClinicWhatsAppView: React.FC<ClinicWhatsAppViewProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    setDraftNumber(clinic.whatsappDisplayNumber || clinic.phone || '');
-  }, [clinic.whatsappDisplayNumber, clinic.phone]);
+    setDraftNumber(safeClinic.whatsappDisplayNumber?.trim() || safeClinic.phone?.trim() || '');
+  }, [safeClinic.whatsappDisplayNumber, safeClinic.phone]);
 
   const isActive = Boolean(clinic.whatsappActive);
 

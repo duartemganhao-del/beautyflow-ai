@@ -327,7 +327,28 @@ export async function fetchWhatsAppStatus(): Promise<WhatsAppConnectionStatus | 
   try {
     const res = await fetch('/api/whatsapp/status');
     if (!res.ok) return null;
-    return (await res.json()) as WhatsAppConnectionStatus;
+    const json = (await res.json()) as Partial<WhatsAppConnectionStatus> | null;
+    if (!json) return null;
+    const recentEvents = Array.isArray(json.recentEvents)
+      ? json.recentEvents
+      : Array.isArray(json.logs)
+        ? json.logs
+        : [];
+    return {
+      accessTokenConfigured: Boolean(json.accessTokenConfigured),
+      phoneNumberIdConfigured: Boolean(json.phoneNumberIdConfigured),
+      verifyTokenConfigured: Boolean(json.verifyTokenConfigured),
+      appSecretConfigured: Boolean(json.appSecretConfigured),
+      alertWebhookConfigured: Boolean(json.alertWebhookConfigured),
+      webhookPath: json.webhookPath ?? '/api/whatsapp/webhook',
+      publicWebhookUrl: json.publicWebhookUrl ?? json.webhookUrl ?? '',
+      recentEvents,
+      configured: Boolean(json.configured),
+      verifyToken: json.verifyToken ?? '',
+      webhookUrl: json.webhookUrl ?? json.publicWebhookUrl ?? '',
+      logs: recentEvents,
+      clinics: Array.isArray(json.clinics) ? json.clinics : [],
+    };
   } catch {
     return null;
   }

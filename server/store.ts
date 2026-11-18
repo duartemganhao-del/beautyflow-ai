@@ -423,7 +423,7 @@ export async function listClinicsForUser(user: StoredUser): Promise<ClinicSummar
 
 export async function listAllClinicsAdmin(): Promise<AdminClinicOverview[]> {
   const rows = await query<{
-    id: string; owner_email: string | null; name: string; phone: string; email: string;
+    id: string; owner_email: string | null; name: string | null; phone: string | null; email: string | null;
     whatsapp_display_number: string | null; whatsapp_phone_number_id: string | null;
     whatsapp_active: boolean | null; appointments_count: string; leads_count: string;
   }>(
@@ -437,13 +437,14 @@ export async function listAllClinicsAdmin(): Promise<AdminClinicOverview[]> {
   );
   return rows.map((row) => ({
     id: row.id,
-    name: row.name,
-    phone: row.phone,
-    email: row.email,
+    name: row.name ?? '',
+    phone: row.phone ?? '',
+    email: row.email ?? '',
     ownerEmail: row.owner_email ?? undefined,
-    whatsappDisplayNumber: row.whatsapp_display_number ?? row.phone,
+    whatsappDisplayNumber: row.whatsapp_display_number ?? row.phone ?? '',
     whatsappPhoneNumberId: row.whatsapp_phone_number_id ?? undefined,
     whatsappActive: Boolean(row.whatsapp_active),
+    whatsappConnected: Boolean(row.whatsapp_active && row.whatsapp_phone_number_id),
     appointmentsCount: Number(row.appointments_count),
     leadsCount: Number(row.leads_count),
   }));
@@ -700,11 +701,13 @@ export async function recordWebhookEvent(event: WhatsAppWebhookEvent): Promise<v
 export async function listWebhookEventsForClinic(
   clinicId?: string
 ): Promise<WhatsAppWebhookEvent[]> {
-  const rows = await query<{ payload: WhatsAppWebhookEvent }>(
+  const rows = await query<{ payload: WhatsAppWebhookEvent | null }>(
     clinicId
       ? 'SELECT payload FROM webhook_events WHERE clinic_id = $1 ORDER BY created_at DESC LIMIT 50'
       : 'SELECT payload FROM webhook_events ORDER BY created_at DESC LIMIT 50',
     clinicId ? [clinicId] : []
   );
-  return rows.map((row) => row.payload);
+  return rows
+    .map((row) => row?.payload)
+    .filter((payload): payload is WhatsAppWebhookEvent => Boolean(payload));
 }

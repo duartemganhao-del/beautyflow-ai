@@ -965,16 +965,26 @@ async function startServer() {
       process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
         ? process.env.APP_URL.replace(/\/$/, '')
         : `${req.protocol}://${req.get('host')}`;
+    const recentEvents = await listWebhookEventsForClinic(ctx.activeClinicId);
+    const clinics = await listAllClinicsAdmin();
+    const accessTokenConfigured = Boolean(envWa.accessToken);
+    const phoneNumberIdConfigured = Boolean(envWa.phoneNumberId);
+    const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN?.trim() ?? '';
 
     const statusPayload: WhatsAppConnectionStatus = {
-      accessTokenConfigured: Boolean(envWa.accessToken),
-      phoneNumberIdConfigured: Boolean(envWa.phoneNumberId),
-      verifyTokenConfigured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN?.trim()),
+      accessTokenConfigured,
+      phoneNumberIdConfigured,
+      verifyTokenConfigured: Boolean(verifyToken),
       appSecretConfigured: Boolean(envWa.appSecret),
       alertWebhookConfigured: Boolean(process.env.CLINIC_ALERT_WEBHOOK_URL?.trim()),
       webhookPath: '/api/whatsapp/webhook',
       publicWebhookUrl: `${baseUrl}/api/whatsapp/webhook`,
-      recentEvents: await listWebhookEventsForClinic(ctx.activeClinicId),
+      recentEvents,
+      configured: accessTokenConfigured && phoneNumberIdConfigured,
+      verifyToken,
+      webhookUrl: `${baseUrl}/api/whatsapp/webhook`,
+      logs: recentEvents,
+      clinics,
     };
     res.json(statusPayload);
   });

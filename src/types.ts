@@ -185,6 +185,7 @@ export interface ClinicSummary {
 export interface AdminClinicOverview extends ClinicSummary {
   appointmentsCount: number;
   leadsCount: number;
+  whatsappConnected?: boolean;
   ownerEmail?: string;
 }
 
@@ -206,6 +207,11 @@ export interface WhatsAppConnectionStatus {
   webhookPath: string;
   publicWebhookUrl: string;
   recentEvents: WhatsAppWebhookEvent[];
+  configured?: boolean;
+  verifyToken?: string;
+  webhookUrl?: string;
+  logs?: WhatsAppWebhookEvent[];
+  clinics?: AdminClinicOverview[];
 }
 
 export interface BootstrapResponse {

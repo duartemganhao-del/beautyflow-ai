@@ -49,6 +49,7 @@ export const WhatsAppArchitectureView: React.FC<WhatsAppArchitectureViewProps> =
   onSyncFromBootstrap,
   onAdminClinicUpdated,
 }) => {
+  const safeChecklist = Array.isArray(checklist) ? checklist : [];
   const [monthlyInbound, setMonthlyInbound] = useState(450);
   const [monthlyOutOfWindow, setMonthlyOutOfWindow] = useState(80);
 
@@ -129,8 +130,8 @@ export const WhatsAppArchitectureView: React.FC<WhatsAppArchitectureViewProps> =
   };
 
   const completedCount = useMemo(
-    () => checklist.filter((item) => item.completed).length,
-    [checklist]
+    () => safeChecklist.filter((item) => item?.completed).length,
+    [safeChecklist]
   );
 
   const costEstimate = useMemo(
@@ -201,6 +202,12 @@ export const WhatsAppArchitectureView: React.FC<WhatsAppArchitectureViewProps> =
   const isMetaLiveReady = Boolean(
     waStatus?.accessTokenConfigured && waStatus?.phoneNumberIdConfigured
   );
+  const safeAdminClinics = Array.isArray(adminClinics) ? adminClinics : [];
+  const recentEvents = Array.isArray(waStatus?.recentEvents)
+    ? waStatus.recentEvents
+    : Array.isArray(waStatus?.logs)
+      ? waStatus.logs
+      : [];
 
   return (
     <div className="space-y-6">
@@ -245,8 +252,8 @@ export const WhatsAppArchitectureView: React.FC<WhatsAppArchitectureViewProps> =
             </div>
           </div>
           <span className="text-xs font-semibold text-[#233D33] tabular-nums whitespace-nowrap">
-            {adminClinics.length} clínica{adminClinics.length === 1 ? '' : 's'} registada
-            {adminClinics.length === 1 ? '' : 's'}
+            {safeAdminClinics.length} clínica{safeAdminClinics.length === 1 ? '' : 's'} registada
+            {safeAdminClinics.length === 1 ? '' : 's'}
           </span>
         </div>
 
@@ -260,12 +267,12 @@ export const WhatsAppArchitectureView: React.FC<WhatsAppArchitectureViewProps> =
         )}
 
         <div className="space-y-3">
-          {adminClinics.length === 0 && (
+          {safeAdminClinics.length === 0 && (
             <p className="rounded-lg border border-[#E6E2DA] bg-[#FAF8F5] px-3.5 py-3 text-sm text-[#5F6662]">
               Nenhuma clínica registada ainda.
             </p>
           )}
-          {adminClinics.map((item) => {
+          {safeAdminClinics.map((item) => {
             const isActive = Boolean(item.whatsappActive);
             const isSaving = savingClinicId === item.id;
             return (
@@ -601,36 +608,37 @@ export const WhatsAppArchitectureView: React.FC<WhatsAppArchitectureViewProps> =
         </div>
 
         {/* Recent Inbound Webhook Events */}
-        {waStatus && waStatus.recentEvents.length > 0 && (
+        {recentEvents.length > 0 && (
           <div className="space-y-2.5 pt-2 border-t border-[#E6E2DA]">
             <h4 className="text-xs font-semibold text-[#5F6662]">
-              Registo de Webhooks WhatsApp Processados ({waStatus.recentEvents.length})
+              Registo de Webhooks WhatsApp Processados ({recentEvents.length})
             </h4>
             <div className="space-y-2 max-h-64 overflow-y-auto">
-              {waStatus.recentEvents.map((ev) => (
+              {(recentEvents ?? []).map((ev) => (
                 <div
-                  key={ev.id}
+                  key={ev?.id ?? `${ev?.from ?? 'evento'}-${ev?.createdAt ?? ''}`}
                   className="rounded-lg border border-[#E6E2DA] bg-[#FAF8F5] p-3 text-xs space-y-1.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-[#1E2422]">
-                      {ev.senderName} (<span className="font-mono tabular-nums">+{ev.from}</span>)
+                      {ev?.senderName ?? 'Remetente desconhecido'} (
+                      <span className="font-mono tabular-nums">+{ev?.from ?? ''}</span>)
                     </span>
                     <span className="text-[11px] font-medium text-[#5F6662]">
-                      {ev.deliveryStatus === 'enviado_meta'
+                      {ev?.deliveryStatus === 'enviado_meta'
                         ? 'Respondido via Meta API'
-                        : ev.deliveryStatus === 'erro_envio'
+                        : ev?.deliveryStatus === 'erro_envio'
                           ? 'Erro no envio Meta'
                           : 'Simulação local / Sem token'}
-                      {ev.bookingCreatedId ? ' · Marcação Pendente criada' : ''}
-                      {ev.escalated ? ' · Encaminhamento Humano' : ''}
+                      {ev?.bookingCreatedId ? ' · Marcação Pendente criada' : ''}
+                      {ev?.escalated ? ' · Encaminhamento Humano' : ''}
                     </span>
                   </div>
                   <p className="text-[#1E2422]">
-                    <strong className="text-[#5F6662]">Recebida:</strong> {ev.inboundText}
+                    <strong className="text-[#5F6662]">Recebida:</strong> {ev?.inboundText ?? ''}
                   </p>
                   <p className="text-[#233D33]">
-                    <strong>Resposta IA:</strong> {ev.outboundReply}
+                    <strong>Resposta IA:</strong> {ev?.outboundReply ?? ''}
                   </p>
                 </div>
               ))}
@@ -704,30 +712,30 @@ export const WhatsAppArchitectureView: React.FC<WhatsAppArchitectureViewProps> =
             </p>
           </div>
           <div className="text-xs font-semibold text-[#233D33] tabular-nums">
-            {completedCount} de {checklist.length} requisitos concluídos
+            {completedCount} de {safeChecklist.length} requisitos concluídos
           </div>
         </div>
 
         <div className="space-y-2.5">
-          {checklist.map((item) => (
+          {safeChecklist.map((item) => (
             <button
-              key={item.id}
+              key={item?.id ?? item?.title ?? 'checklist-item'}
               type="button"
-              onClick={() => onToggleChecklistItem(item.id)}
+              onClick={() => item?.id && onToggleChecklistItem(item.id)}
               className={`w-full text-left flex items-start gap-3.5 rounded-xl border p-4 transition-colors cursor-pointer ${
-                item.completed
+                item?.completed
                   ? 'border-emerald-200 bg-emerald-50/40'
                   : 'border-[#E6E2DA] bg-[#FAF8F5]/50 hover:bg-white'
               }`}
             >
-              {item.completed ? (
+              {item?.completed ? (
                 <CheckCircle2 className="h-5 w-5 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
               ) : (
                 <Circle className="h-5 w-5 text-[#8A918D] shrink-0 mt-0.5" aria-hidden="true" />
               )}
               <div className="space-y-1">
-                <p className="text-sm font-semibold text-[#1E2422]">{item.title}</p>
-                <p className="text-xs text-[#5F6662] leading-relaxed">{item.description}</p>
+                <p className="text-sm font-semibold text-[#1E2422]">{item?.title ?? ''}</p>
+                <p className="text-xs text-[#5F6662] leading-relaxed">{item?.description ?? ''}</p>
               </div>
             </button>
           ))}
