@@ -1,0 +1,6 @@
+{
+  "name": "BeautyFlow",
+  "description": "Assistente inteligente de atendimento, marcações e recuperação de leads para clínicas de estética e salões de beleza em Portugal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

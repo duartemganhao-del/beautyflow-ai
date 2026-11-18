@@ -1,0 +1,710 @@
+import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+import type {
+  AdminClinicOverview,
+  Appointment,
+  AuthUserPublic,
+  ClinicProfile,
+  ClinicSummary,
+  Lead,
+  StaffAlert,
+  WhatsAppChecklistItem,
+  WhatsAppWebhookEvent,
+} from '../src/types.ts';
+import { hashPassword } from './auth.ts';
+
+export const ADMIN_USER_ID = 'user-platform-admin';
+
+export interface StoredUser extends AuthUserPublic {
+  passwordHash: string;
+}
+
+export interface WhatsAppThreadMessage {
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+}
+
+export interface ClinicTenantRecord {
+  id: string;
+  ownerEmail?: string;
+  clinic: ClinicProfile;
+  appointments: Appointment[];
+  leads: Lead[];
+  checklist: WhatsAppChecklistItem[];
+  alerts: StaffAlert[];
+  whatsappThreads: Record<string, WhatsAppThreadMessage[]>;
+}
+
+const databaseUrl = process.env.DATABASE_URL?.trim();
+if (!databaseUrl) {
+  console.warn(
+    'DATABASE_URL não está definido. Configure a ligação PostgreSQL/Supabase antes de usar a persistência.'
+  );
+}
+
+export const pool = databaseUrl
+  ? new Pool({
+      connectionString: databaseUrl,
+      ssl: { rejectUnauthorized: false },
+    })
+  : null;
+
+const EMPTY_CLINIC: ClinicProfile = {
+  name: '',
+  address: '',
+  phone: '',
+  email: '',
+  schedule: [],
+  services: [],
+  faqs: [],
+  cancellationPolicy: '',
+  escalationRules: [],
+  holidayNote: '',
+  whatsappActive: false,
+};
+
+function emptyTenant(): ClinicTenantRecord {
+  return {
+    id: '',
+    clinic: { ...EMPTY_CLINIC },
+    appointments: [],
+    leads: [],
+    checklist: [],
+    alerts: [],
+    whatsappThreads: {},
+  };
+}
+
+function requirePool(): Pool {
+  if (!pool) {
+    throw new Error('DATABASE_URL não está definido; persistência PostgreSQL indisponível.');
+  }
+  return pool;
+}
+
+async function query<T extends QueryResultRow = QueryResultRow>(
+  text: string,
+  values: unknown[] = [],
+  client?: PoolClient
+): Promise<T[]> {
+  const result = await (client ?? requirePool()).query<T>(text, values);
+  return result.rows;
+}
+
+function rowToUser(row: {
+  id: string;
+  name: string;
+  email: string;
+  password_hash: string;
+  role: 'admin' | 'clinic';
+  clinic_ids: string[] | null;
+  is_demo_account: boolean | null;
+}): StoredUser {
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    passwordHash: row.password_hash,
+    role: row.role,
+    clinicIds: row.clinic_ids ?? [],
+    isDemoAccount: row.is_demo_account ?? undefined,
+  };
+}
+
+function createAdminUser(): StoredUser {
+  const email = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD;
+  if (!email || !password) {
+    throw new Error('ADMIN_EMAIL e ADMIN_PASSWORD são obrigatórios para iniciar o servidor.');
+  }
+  return {
+    id: ADMIN_USER_ID,
+    name: 'Administrador',
+    email,
+    passwordHash: hashPassword(password),
+    role: 'admin',
+    clinicIds: [],
+  };
+}
+
+export async function initializeDatabase(): Promise<void> {
+  if (!pool) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('admin', 'clinic')),
+      clinic_ids TEXT[] NOT NULL DEFAULT '{}',
+      is_demo_account BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS clinics (
+      id TEXT PRIMARY KEY,
+      owner_email TEXT,
+      profile JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS appointments (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+      payload JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS appointments_clinic_id_idx ON appointments(clinic_id);
+    CREATE TABLE IF NOT EXISTS leads (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+      payload JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS leads_clinic_id_idx ON leads(clinic_id);
+    CREATE TABLE IF NOT EXISTS checklists (
+      clinic_id TEXT PRIMARY KEY REFERENCES clinics(id) ON DELETE CASCADE,
+      payload JSONB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS alerts (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+      payload JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS alerts_clinic_id_idx ON alerts(clinic_id);
+    CREATE TABLE IF NOT EXISTS whatsapp_threads (
+      clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+      phone TEXT NOT NULL,
+      payload JSONB NOT NULL,
+      PRIMARY KEY (clinic_id, phone)
+    );
+    CREATE TABLE IF NOT EXISTS webhook_events (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL,
+      payload JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS webhook_events_clinic_id_idx ON webhook_events(clinic_id);
+    CREATE TABLE IF NOT EXISTS processed_wamids (
+      wamid TEXT PRIMARY KEY,
+      processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  const admin = createAdminUser();
+  await pool.query(
+    `INSERT INTO users (id, name, email, password_hash, role, clinic_ids, is_demo_account)
+     VALUES ($1, $2, $3, $4, 'admin', '{}', FALSE)
+     ON CONFLICT (email) DO UPDATE SET
+       id = EXCLUDED.id,
+       name = EXCLUDED.name,
+       password_hash = EXCLUDED.password_hash,
+       role = 'admin',
+       clinic_ids = '{}',
+       is_demo_account = FALSE`,
+    [admin.id, admin.name, admin.email, admin.passwordHash]
+  );
+  await pool.query(
+    `DELETE FROM users WHERE role = 'admin' AND email <> $1`,
+    [admin.email]
+  );
+}
+
+export function getPublicUser(user: StoredUser): AuthUserPublic {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    clinicIds: user.clinicIds,
+    isDemoAccount: user.isDemoAccount,
+  };
+}
+
+export async function findUserById(userId: string): Promise<StoredUser | undefined> {
+  const rows = await query<{
+    id: string; name: string; email: string; password_hash: string;
+    role: 'admin' | 'clinic'; clinic_ids: string[] | null; is_demo_account: boolean | null;
+  }>(
+    'SELECT id, name, email, password_hash, role, clinic_ids, is_demo_account FROM users WHERE id = $1',
+    [userId]
+  );
+  return rows[0] ? rowToUser(rows[0]) : undefined;
+}
+
+export async function findUserByEmail(email: string): Promise<StoredUser | undefined> {
+  const rows = await query<{
+    id: string; name: string; email: string; password_hash: string;
+    role: 'admin' | 'clinic'; clinic_ids: string[] | null; is_demo_account: boolean | null;
+  }>(
+    'SELECT id, name, email, password_hash, role, clinic_ids, is_demo_account FROM users WHERE LOWER(email) = LOWER($1)',
+    [email.trim()]
+  );
+  return rows[0] ? rowToUser(rows[0]) : undefined;
+}
+
+export async function getAdminUser(): Promise<StoredUser> {
+  const admin = await findUserByEmail(process.env.ADMIN_EMAIL ?? '');
+  if (!admin) throw new Error('A conta de administrador não está inicializada.');
+  return admin;
+}
+
+function newClinicProfile(
+  name: string,
+  phone: string,
+  address = '',
+  email = ''
+): ClinicProfile {
+  return {
+    ...EMPTY_CLINIC,
+    name: name.trim(),
+    phone: phone.trim(),
+    email: email.trim(),
+    address: address.trim(),
+    whatsappDisplayNumber: phone.trim(),
+  };
+}
+
+export async function registerClinicAccount(input: {
+  email: string;
+  password: string;
+  clinicName: string;
+  whatsappNumber: string;
+}): Promise<{ user: StoredUser; tenant: ClinicTenantRecord }> {
+  const db = requirePool();
+  const client = await db.connect();
+  const cleanEmail = input.email.trim().toLowerCase();
+  const clinicId = `clinic-${Date.now().toString(36)}`;
+  const userId = `user-${Date.now().toString(36)}`;
+  const tenant: ClinicTenantRecord = {
+    id: clinicId,
+    ownerEmail: cleanEmail,
+    clinic: newClinicProfile(input.clinicName, input.whatsappNumber, '', cleanEmail),
+    appointments: [],
+    leads: [],
+    checklist: [],
+    alerts: [],
+    whatsappThreads: {},
+  };
+  const user: StoredUser = {
+    id: userId,
+    name: input.clinicName.trim(),
+    email: cleanEmail,
+    passwordHash: hashPassword(input.password),
+    role: 'clinic',
+    clinicIds: [clinicId],
+  };
+
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      `INSERT INTO clinics (id, owner_email, profile) VALUES ($1, $2, $3)`,
+      [clinicId, cleanEmail, tenant.clinic]
+    );
+    await client.query(
+      `INSERT INTO users (id, name, email, password_hash, role, clinic_ids, is_demo_account)
+       VALUES ($1, $2, $3, $4, 'clinic', $5, FALSE)`,
+      [user.id, user.name, user.email, user.passwordHash, user.clinicIds]
+    );
+    await client.query('COMMIT');
+    return { user, tenant };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function createAdditionalClinicForUser(
+  userId: string,
+  input: { clinicName: string; phone: string; address: string; email: string }
+): Promise<ClinicTenantRecord> {
+  const clinicId = `clinic-${Date.now().toString(36)}`;
+  const cleanPhone = input.phone.trim();
+  const tenant: ClinicTenantRecord = {
+    id: clinicId,
+    ownerEmail: input.email.trim() || undefined,
+    clinic: newClinicProfile(input.clinicName, cleanPhone, input.address, input.email),
+    appointments: [],
+    leads: [],
+    checklist: [],
+    alerts: [],
+    whatsappThreads: {},
+  };
+  const user = await findUserById(userId);
+  if (!user) throw new Error('Utilizador não encontrado.');
+  await query(
+    `INSERT INTO clinics (id, owner_email, profile) VALUES ($1, $2, $3)`,
+    [clinicId, tenant.ownerEmail ?? null, tenant.clinic]
+  );
+  const clinicIds = [...new Set([...user.clinicIds, clinicId])];
+  await query('UPDATE users SET clinic_ids = $1 WHERE id = $2', [clinicIds, userId]);
+  return tenant;
+}
+
+async function getTenantRows(clinicId: string): Promise<ClinicTenantRecord | null> {
+  if (!clinicId) return null;
+  const clinics = await query<{ id: string; owner_email: string | null; profile: ClinicProfile }>(
+    'SELECT id, owner_email, profile FROM clinics WHERE id = $1',
+    [clinicId]
+  );
+  const clinic = clinics[0];
+  if (!clinic) return null;
+  const [appointments, leads, checklist, alerts, threads] = await Promise.all([
+    query<{ payload: Appointment }>('SELECT payload FROM appointments WHERE clinic_id = $1 ORDER BY created_at DESC', [clinicId]),
+    query<{ payload: Lead }>('SELECT payload FROM leads WHERE clinic_id = $1 ORDER BY created_at DESC', [clinicId]),
+    query<{ payload: WhatsAppChecklistItem[] }>('SELECT payload FROM checklists WHERE clinic_id = $1', [clinicId]),
+    query<{ payload: StaffAlert }>('SELECT payload FROM alerts WHERE clinic_id = $1 ORDER BY created_at DESC LIMIT 50', [clinicId]),
+    query<{ phone: string; payload: WhatsAppThreadMessage[] }>('SELECT phone, payload FROM whatsapp_threads WHERE clinic_id = $1', [clinicId]),
+  ]);
+  return {
+    id: clinic.id,
+    ownerEmail: clinic.owner_email ?? undefined,
+    clinic: clinic.profile,
+    appointments: appointments.map((row) => row.payload),
+    leads: leads.map((row) => row.payload),
+    checklist: checklist[0]?.payload ?? [],
+    alerts: alerts.map((row) => row.payload),
+    whatsappThreads: Object.fromEntries(threads.map((row) => [row.phone, row.payload])),
+  };
+}
+
+export async function getTenant(clinicId: string): Promise<ClinicTenantRecord> {
+  return (await getTenantRows(clinicId)) ?? emptyTenant();
+}
+
+export async function tenantExists(clinicId: string): Promise<boolean> {
+  const rows = await query<{ exists: boolean }>(
+    'SELECT EXISTS (SELECT 1 FROM clinics WHERE id = $1) AS exists',
+    [clinicId]
+  );
+  return Boolean(rows[0]?.exists);
+}
+
+export async function findTenantByPhoneNumberId(
+  phoneNumberId: string
+): Promise<ClinicTenantRecord> {
+  const rows = await query<{ id: string }>(
+    `SELECT id FROM clinics WHERE profile->>'whatsappPhoneNumberId' = $1 LIMIT 1`,
+    [phoneNumberId]
+  );
+  return getTenant(rows[0]?.id ?? '');
+}
+
+async function clinicSummaries(where = '', values: unknown[] = []): Promise<ClinicSummary[]> {
+  const rows = await query<{
+    id: string; name: string; phone: string; email: string;
+    whatsapp_display_number: string | null; whatsapp_phone_number_id: string | null;
+    whatsapp_active: boolean | null;
+  }>(
+    `SELECT id, profile->>'name' AS name, profile->>'phone' AS phone,
+      profile->>'email' AS email, profile->>'whatsappDisplayNumber' AS whatsapp_display_number,
+      profile->>'whatsappPhoneNumberId' AS whatsapp_phone_number_id,
+      COALESCE((profile->>'whatsappActive')::boolean, FALSE) AS whatsapp_active
+     FROM clinics ${where}`,
+    values
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    phone: row.phone,
+    email: row.email,
+    whatsappDisplayNumber: row.whatsapp_display_number ?? row.phone,
+    whatsappPhoneNumberId: row.whatsapp_phone_number_id ?? undefined,
+    whatsappActive: Boolean(row.whatsapp_active),
+  }));
+}
+
+export async function listClinicsForUser(user: StoredUser): Promise<ClinicSummary[]> {
+  if (user.role === 'admin') return clinicSummaries('ORDER BY created_at ASC');
+  if (user.clinicIds.length === 0) return [];
+  return clinicSummaries('WHERE id = ANY($1) ORDER BY created_at ASC', [user.clinicIds]);
+}
+
+export async function listAllClinicsAdmin(): Promise<AdminClinicOverview[]> {
+  const rows = await query<{
+    id: string; owner_email: string | null; name: string; phone: string; email: string;
+    whatsapp_display_number: string | null; whatsapp_phone_number_id: string | null;
+    whatsapp_active: boolean | null; appointments_count: string; leads_count: string;
+  }>(
+    `SELECT c.id, c.owner_email, c.profile->>'name' AS name, c.profile->>'phone' AS phone,
+      c.profile->>'email' AS email, c.profile->>'whatsappDisplayNumber' AS whatsapp_display_number,
+      c.profile->>'whatsappPhoneNumberId' AS whatsapp_phone_number_id,
+      COALESCE((c.profile->>'whatsappActive')::boolean, FALSE) AS whatsapp_active,
+      (SELECT COUNT(*) FROM appointments a WHERE a.clinic_id = c.id) AS appointments_count,
+      (SELECT COUNT(*) FROM leads l WHERE l.clinic_id = c.id) AS leads_count
+     FROM clinics c ORDER BY c.created_at ASC`
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    phone: row.phone,
+    email: row.email,
+    ownerEmail: row.owner_email ?? undefined,
+    whatsappDisplayNumber: row.whatsapp_display_number ?? row.phone,
+    whatsappPhoneNumberId: row.whatsapp_phone_number_id ?? undefined,
+    whatsappActive: Boolean(row.whatsapp_active),
+    appointmentsCount: Number(row.appointments_count),
+    leadsCount: Number(row.leads_count),
+  }));
+}
+
+export async function updateClinicWhatsAppActivation(
+  clinicId: string,
+  patch: { whatsappPhoneNumberId?: string; whatsappActive: boolean }
+): Promise<ClinicTenantRecord | null> {
+  const tenant = await getTenantRows(clinicId);
+  if (!tenant) return null;
+  tenant.clinic = {
+    ...tenant.clinic,
+    whatsappPhoneNumberId: patch.whatsappPhoneNumberId?.trim() || undefined,
+    whatsappActive: patch.whatsappActive,
+  };
+  await query('UPDATE clinics SET profile = $1 WHERE id = $2', [tenant.clinic, clinicId]);
+  return tenant;
+}
+
+export async function updateClinicDisplayWhatsAppNumber(
+  clinicId: string,
+  whatsappNumber: string
+): Promise<ClinicTenantRecord | null> {
+  const tenant = await getTenantRows(clinicId);
+  if (!tenant) return null;
+  tenant.clinic = { ...tenant.clinic, whatsappDisplayNumber: whatsappNumber.trim() };
+  await query('UPDATE clinics SET profile = $1 WHERE id = $2', [tenant.clinic, clinicId]);
+  return tenant;
+}
+
+export async function updateTenantClinic(
+  clinicId: string,
+  clinic: ClinicProfile,
+  allowAdminFields: boolean
+): Promise<ClinicTenantRecord> {
+  const tenant = await getTenant(clinicId);
+  const next = { ...clinic };
+  if (!allowAdminFields) {
+    next.whatsappPhoneNumberId = tenant.clinic.whatsappPhoneNumberId;
+    next.whatsappActive = tenant.clinic.whatsappActive;
+  }
+  await query('UPDATE clinics SET profile = $1 WHERE id = $2', [next, clinicId]);
+  return { ...tenant, clinic: next };
+}
+
+function normalizeAppointment(appointment: Appointment): Appointment {
+  const digits = appointment.clientPhone.replace(/\D/g, '');
+  return {
+    ...appointment,
+    clientPhone: /^9\d{8}$/.test(digits) ? `351${digits}` : digits,
+  };
+}
+
+export async function saveTenantAppointments(
+  clinicId: string,
+  appointments: Appointment[]
+): Promise<void> {
+  const normalized = appointments.map(normalizeAppointment);
+  const client = await requirePool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM appointments WHERE clinic_id = $1', [clinicId]);
+    for (const appointment of normalized) {
+      await client.query(
+        'INSERT INTO appointments (id, clinic_id, payload) VALUES ($1, $2, $3)',
+        [appointment.id, clinicId, appointment]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function addTenantAppointment(
+  clinicId: string,
+  appointment: Appointment
+): Promise<void> {
+  const normalized = normalizeAppointment(appointment);
+  await query(
+    `INSERT INTO appointments (id, clinic_id, payload) VALUES ($1, $2, $3)
+     ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload`,
+    [normalized.id, clinicId, normalized]
+  );
+}
+
+export async function saveTenantLeads(clinicId: string, leads: Lead[]): Promise<void> {
+  const client = await requirePool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM leads WHERE clinic_id = $1', [clinicId]);
+    for (const lead of leads) {
+      await client.query('INSERT INTO leads (id, clinic_id, payload) VALUES ($1, $2, $3)', [
+        lead.id, clinicId, lead,
+      ]);
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function upsertLeadOptOutByPhone(
+  clinicId: string,
+  phone: string,
+  senderName: string
+): Promise<Lead> {
+  const tenant = await getTenant(clinicId);
+  const digits = phone.replace(/\D/g, '').slice(-9);
+  const existing = tenant.leads.find(
+    (lead) => lead.contact.replace(/\D/g, '').slice(-9) === digits
+  );
+  const today = new Date().toISOString().slice(0, 10);
+  if (existing) {
+    const updated = {
+      ...existing,
+      rgpdOptOut: true,
+      status: 'Não Contactar (RGPD)' as const,
+      lastContactDate: today,
+      notes: `${existing.notes} | Pedido automático de Opt-Out via WhatsApp.`,
+    };
+    await query('UPDATE leads SET payload = $1 WHERE id = $2 AND clinic_id = $3', [
+      updated, updated.id, clinicId,
+    ]);
+    return updated;
+  }
+  const created: Lead = {
+    id: `lead-${Date.now().toString(36)}`,
+    name: senderName,
+    contact: `+${phone.replace(/^\+/, '')}`,
+    source: 'WhatsApp',
+    serviceOfInterest: 'Atendimento Geral WhatsApp',
+    lastContactDate: today,
+    notes: 'Solicitou Opt-Out RGPD diretamente por mensagem WhatsApp.',
+    status: 'Não Contactar (RGPD)',
+    rgpdOptOut: true,
+  };
+  await query('INSERT INTO leads (id, clinic_id, payload) VALUES ($1, $2, $3)', [
+    created.id, clinicId, created,
+  ]);
+  return created;
+}
+
+export async function saveTenantChecklist(
+  clinicId: string,
+  checklist: WhatsAppChecklistItem[]
+): Promise<void> {
+  await query(
+    `INSERT INTO checklists (clinic_id, payload) VALUES ($1, $2)
+     ON CONFLICT (clinic_id) DO UPDATE SET payload = EXCLUDED.payload`,
+    [clinicId, checklist]
+  );
+}
+
+export async function addStaffAlert(alert: StaffAlert): Promise<void> {
+  await query('INSERT INTO alerts (id, clinic_id, payload) VALUES ($1, $2, $3)', [
+    alert.id, alert.clinicId, alert,
+  ]);
+}
+
+export async function markAllAlertsRead(clinicId: string): Promise<StaffAlert[]> {
+  const tenant = await getTenant(clinicId);
+  const alerts = tenant.alerts.map((alert) => ({ ...alert, read: true }));
+  for (const alert of alerts) {
+    await query('UPDATE alerts SET payload = $1 WHERE id = $2 AND clinic_id = $3', [
+      alert, alert.id, clinicId,
+    ]);
+  }
+  return alerts;
+}
+
+export async function markAlertRead(clinicId: string, alertId: string): Promise<StaffAlert[]> {
+  const tenant = await getTenant(clinicId);
+  const alerts = tenant.alerts.map((alert) =>
+    alert.id === alertId ? { ...alert, read: true } : alert
+  );
+  const target = alerts.find((alert) => alert.id === alertId);
+  if (target) {
+    await query('UPDATE alerts SET payload = $1 WHERE id = $2 AND clinic_id = $3', [
+      target, target.id, clinicId,
+    ]);
+  }
+  return alerts;
+}
+
+export async function appendWhatsAppThreadTurn(
+  clinicId: string,
+  phone: string,
+  userText: string,
+  assistantReply: string
+): Promise<void> {
+  const tenant = await getTenant(clinicId);
+  const thread = tenant.whatsappThreads[phone] ?? [];
+  const now = new Date().toISOString();
+  const updated = [
+    ...thread,
+    { role: 'user' as const, text: userText, timestamp: now },
+    { role: 'assistant' as const, text: assistantReply, timestamp: now },
+  ].slice(-20);
+  await query(
+    `INSERT INTO whatsapp_threads (clinic_id, phone, payload) VALUES ($1, $2, $3)
+     ON CONFLICT (clinic_id, phone) DO UPDATE SET payload = EXCLUDED.payload`,
+    [clinicId, phone, updated]
+  );
+}
+
+export async function getWhatsAppThread(
+  clinicId: string,
+  phone: string
+): Promise<WhatsAppThreadMessage[]> {
+  const rows = await query<{ payload: WhatsAppThreadMessage[] }>(
+    'SELECT payload FROM whatsapp_threads WHERE clinic_id = $1 AND phone = $2',
+    [clinicId, phone]
+  );
+  return rows[0]?.payload ?? [];
+}
+
+export async function hasProcessedWamid(wamid: string): Promise<boolean> {
+  const rows = await query<{ exists: boolean }>(
+    'SELECT EXISTS (SELECT 1 FROM processed_wamids WHERE wamid = $1) AS exists',
+    [wamid]
+  );
+  return Boolean(rows[0]?.exists);
+}
+
+export async function recordProcessedWamid(wamid: string): Promise<void> {
+  await query(
+    'INSERT INTO processed_wamids (wamid) VALUES ($1) ON CONFLICT (wamid) DO NOTHING',
+    [wamid]
+  );
+}
+
+export async function recordWebhookEvent(event: WhatsAppWebhookEvent): Promise<void> {
+  await query('INSERT INTO webhook_events (id, clinic_id, payload) VALUES ($1, $2, $3)', [
+    event.id, event.clinicId, event,
+  ]);
+  await query(
+    `DELETE FROM webhook_events
+     WHERE id IN (
+       SELECT id FROM webhook_events
+       WHERE clinic_id = $1 ORDER BY created_at DESC OFFSET 50
+     )`,
+    [event.clinicId]
+  );
+}
+
+export async function listWebhookEventsForClinic(
+  clinicId?: string
+): Promise<WhatsAppWebhookEvent[]> {
+  const rows = await query<{ payload: WhatsAppWebhookEvent }>(
+    clinicId
+      ? 'SELECT payload FROM webhook_events WHERE clinic_id = $1 ORDER BY created_at DESC LIMIT 50'
+      : 'SELECT payload FROM webhook_events ORDER BY created_at DESC LIMIT 50',
+    clinicId ? [clinicId] : []
+  );
+  return rows.map((row) => row.payload);
+}
