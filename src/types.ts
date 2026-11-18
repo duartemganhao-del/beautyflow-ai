@@ -25,6 +25,16 @@ export interface DaySchedule {
   close: string;
 }
 
+export const DEFAULT_WEEKLY_SCHEDULE: DaySchedule[] = [
+  { dayKey: 'segunda', label: 'Segunda-feira', closed: false, open: '09:00', close: '19:00' },
+  { dayKey: 'terca', label: 'Terça-feira', closed: false, open: '09:00', close: '19:00' },
+  { dayKey: 'quarta', label: 'Quarta-feira', closed: false, open: '09:00', close: '19:00' },
+  { dayKey: 'quinta', label: 'Quinta-feira', closed: false, open: '09:00', close: '19:00' },
+  { dayKey: 'sexta', label: 'Sexta-feira', closed: false, open: '09:00', close: '19:00' },
+  { dayKey: 'sabado', label: 'Sábado', closed: false, open: '09:00', close: '13:00' },
+  { dayKey: 'domingo', label: 'Domingo', closed: true, open: '09:00', close: '19:00' },
+];
+
 export type ServiceCategory = 'Rosto' | 'Laser' | 'Corpo' | 'Avaliação' | 'Outro';
 
 export interface ServiceItem {

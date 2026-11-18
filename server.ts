@@ -551,7 +551,7 @@ async function startServer() {
       res.status(403).json({ error: 'Acesso reservado ao administrador da plataforma.' });
       return;
     }
-    res.json({ clinics: listAllClinicsAdmin() });
+    res.json({ clinics: await listAllClinicsAdmin() });
   });
 
   app.patch('/api/admin/clinics/:clinicId/whatsapp', async (req, res) => {
@@ -583,7 +583,7 @@ async function startServer() {
 
     res.json({
       clinic: updated.clinic,
-      clinicsAdmin: listAllClinicsAdmin(),
+      clinicsAdmin: await listAllClinicsAdmin(),
       clinics: await listClinicsForUser(ctx.user),
     });
   });

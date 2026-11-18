@@ -13,6 +13,7 @@ import type {
   ServiceCategory,
   ServiceItem,
 } from '../types';
+import { DEFAULT_WEEKLY_SCHEDULE } from '../types';
 
 interface ClinicConfigViewProps {
   clinic: ClinicProfile;
@@ -20,12 +21,22 @@ interface ClinicConfigViewProps {
   onSaveClinic: (updated: ClinicProfile) => void;
 }
 
+function withDefaultSchedule(clinic: ClinicProfile): ClinicProfile {
+  return {
+    ...clinic,
+    schedule:
+      Array.isArray(clinic?.schedule) && clinic.schedule.length === 7
+        ? clinic.schedule
+        : DEFAULT_WEEKLY_SCHEDULE.map((day) => ({ ...day })),
+  };
+}
+
 export const ClinicConfigView: React.FC<ClinicConfigViewProps> = ({
   clinic,
   isAdmin = true,
   onSaveClinic,
 }) => {
-  const [draft, setDraft] = useState<ClinicProfile>(clinic);
+  const [draft, setDraft] = useState<ClinicProfile>(() => withDefaultSchedule(clinic));
   const [activeSection, setActiveSection] = useState<
     'geral' | 'horarios' | 'servicos' | 'faqs'
   >('geral');
@@ -50,7 +61,7 @@ export const ClinicConfigView: React.FC<ClinicConfigViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setDraft(clinic);
+    setDraft(withDefaultSchedule(clinic));
   }, [clinic]);
 
   const handleSave = (e?: React.FormEvent) => {

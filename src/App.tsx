@@ -48,6 +48,7 @@ import type {
   TabId,
   WhatsAppChecklistItem,
 } from './types';
+import { DEFAULT_WEEKLY_SCHEDULE } from './types';
 
 interface NavItemConfig {
   id: TabId;
@@ -115,13 +116,30 @@ export default function App() {
   const applyBootstrap = (data: BootstrapResponse, resetTabForRole = false) => {
     setUser(data.user);
     setActiveClinicId(data.activeClinicId);
-    setClinics(data.clinics);
+    setClinics(Array.isArray(data?.clinics) ? data.clinics : []);
     if (data.user) {
-      setClinic(data.clinic);
-      setAppointments(data.appointments);
-      setLeads(data.leads);
-      setChecklist(data.checklist);
-      setAlerts(data.alerts);
+      setClinic({
+        ...(data.clinic ?? {
+          name: '',
+          address: '',
+          phone: '',
+          email: '',
+          schedule: [],
+          services: [],
+          faqs: [],
+          cancellationPolicy: '',
+          escalationRules: [],
+          holidayNote: '',
+        }),
+        schedule:
+          Array.isArray(data?.clinic?.schedule) && data.clinic.schedule.length === 7
+            ? data.clinic.schedule
+            : DEFAULT_WEEKLY_SCHEDULE.map((day) => ({ ...day })),
+      });
+      setAppointments(Array.isArray(data.appointments) ? data.appointments : []);
+      setLeads(Array.isArray(data.leads) ? data.leads : []);
+      setChecklist(Array.isArray(data.checklist) ? data.checklist : []);
+      setAlerts(Array.isArray(data.alerts) ? data.alerts : []);
 
       const allowedIds = (
         data.user.role === 'admin' ? ADMIN_NAV_ITEMS : CLINIC_NAV_ITEMS

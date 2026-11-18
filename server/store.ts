@@ -10,6 +10,7 @@ import type {
   WhatsAppChecklistItem,
   WhatsAppWebhookEvent,
 } from '../src/types.ts';
+import { DEFAULT_WEEKLY_SCHEDULE } from '../src/types.ts';
 import { hashPassword } from './auth.ts';
 
 export const ADMIN_USER_ID = 'user-platform-admin';
@@ -54,7 +55,7 @@ const EMPTY_CLINIC: ClinicProfile = {
   address: '',
   phone: '',
   email: '',
-  schedule: [],
+  schedule: DEFAULT_WEEKLY_SCHEDULE.map((day) => ({ ...day })),
   services: [],
   faqs: [],
   cancellationPolicy: '',
@@ -72,6 +73,17 @@ function emptyTenant(): ClinicTenantRecord {
     checklist: [],
     alerts: [],
     whatsappThreads: {},
+  };
+}
+
+function normalizeClinicProfile(profile: ClinicProfile | null | undefined): ClinicProfile {
+  const base = profile ?? EMPTY_CLINIC;
+  return {
+    ...base,
+    schedule:
+      Array.isArray(base.schedule) && base.schedule.length === 7
+        ? base.schedule
+        : DEFAULT_WEEKLY_SCHEDULE.map((day) => ({ ...day })),
   };
 }
 
@@ -360,7 +372,7 @@ async function getTenantRows(clinicId: string): Promise<ClinicTenantRecord | nul
   return {
     id: clinic.id,
     ownerEmail: clinic.owner_email ?? undefined,
-    clinic: clinic.profile,
+    clinic: normalizeClinicProfile(clinic.profile),
     appointments: appointments.map((row) => row.payload),
     leads: leads.map((row) => row.payload),
     checklist: checklist[0]?.payload ?? [],
@@ -482,7 +494,7 @@ export async function updateTenantClinic(
   allowAdminFields: boolean
 ): Promise<ClinicTenantRecord> {
   const tenant = await getTenant(clinicId);
-  const next = { ...clinic };
+  const next = normalizeClinicProfile(clinic);
   if (!allowAdminFields) {
     next.whatsappPhoneNumberId = tenant.clinic.whatsappPhoneNumberId;
     next.whatsappActive = tenant.clinic.whatsappActive;

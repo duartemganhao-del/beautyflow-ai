@@ -86,7 +86,17 @@ export const WhatsAppArchitectureView: React.FC<WhatsAppArchitectureViewProps> =
 
   useEffect(() => {
     void fetchWhatsAppStatus().then((st) => {
-      if (st) setWaStatus(st);
+      if (st) {
+        setWaStatus(st);
+        if (Array.isArray(st.clinics) && st.clinics.length > 0) {
+          setAdminClinics(st.clinics);
+          const drafts: Record<string, string> = {};
+          for (const c of st.clinics) {
+            drafts[c.id] = c.whatsappPhoneNumberId ?? '';
+          }
+          setPhoneIdDrafts(drafts);
+        }
+      }
     });
     void fetchAdminClinicsApi().then((list) => {
       setAdminClinics(list);

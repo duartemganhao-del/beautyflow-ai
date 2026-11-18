@@ -133,8 +133,8 @@ export async function fetchAdminClinicsApi(): Promise<AdminClinicOverview[]> {
   try {
     const res = await fetch('/api/admin/clinics');
     if (!res.ok) return [];
-    const json = (await res.json()) as { clinics?: AdminClinicOverview[] };
-    return json.clinics ?? [];
+    const json = (await res.json()) as { clinics?: AdminClinicOverview[] | null } | null;
+    return Array.isArray(json?.clinics) ? json.clinics : [];
   } catch {
     return [];
   }
