@@ -353,6 +353,7 @@ async function processInboundWhatsAppMessages(
       clinic: tenant.clinic,
       appointments: tenant.appointments,
       origin: 'WhatsApp Oficial',
+      clientPhone: `351${msg.from.replace(/^\+/, '').replace(/^351/, '')}`,
     });
 
     await appendWhatsAppThreadTurn(tenant.id, msg.from, msg.text, aiResult.reply);

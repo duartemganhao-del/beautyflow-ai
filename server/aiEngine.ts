@@ -48,7 +48,7 @@ export function createAiClient(): GoogleGenAI | null {
 const criarPedidoMarcacaoDeclaration: FunctionDeclaration = {
   name: 'criarPedidoMarcacao',
   description:
-    'Regista um novo pedido de marcação com o estado Pendente após recolher serviço, data (AAAA-MM-DD), hora (HH:MM), nome completo e telemóvel do cliente.',
+    'Regista um novo pedido de marcação com o estado Pendente após recolher serviço, data e hora em formato interno normalizado, nome completo e telemóvel identificado pelo canal.',
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -58,11 +58,11 @@ const criarPedidoMarcacaoDeclaration: FunctionDeclaration = {
       },
       date: {
         type: Type.STRING,
-        description: 'Data pretendida no formato AAAA-MM-DD.',
+        description: 'Data pretendida convertida internamente para uma data ISO AAAA-MM-DD.',
       },
       time: {
         type: Type.STRING,
-        description: 'Hora de início pretendida no formato HH:MM (24h).',
+        description: 'Hora de início convertida internamente para o formato HH:MM (24h).',
       },
       clientName: {
         type: Type.STRING,
@@ -70,10 +70,10 @@ const criarPedidoMarcacaoDeclaration: FunctionDeclaration = {
       },
       clientPhone: {
         type: Type.STRING,
-        description: 'Número de telemóvel do cliente.',
+        description: 'Número identificado pelo WhatsApp. Pode ser omitido quando o canal já fornece o número.',
       },
     },
-    required: ['serviceName', 'date', 'time', 'clientName', 'clientPhone'],
+    required: ['serviceName', 'date', 'time', 'clientName'],
   },
 };
 
@@ -128,6 +128,7 @@ export async function runClinicAiTurn(params: {
   appointments: Appointment[];
   origin: AppointmentOrigin;
   referenceDate?: string;
+  clientPhone?: string;
 }): Promise<RunAiTurnResult> {
   const { clinicId, messages, clinic, appointments, origin } = params;
   const referenceDate = params.referenceDate || new Date().toISOString().slice(0, 10);
@@ -145,7 +146,8 @@ export async function runClinicAiTurn(params: {
       clinic,
       appointments,
       referenceDate,
-      reason
+      reason,
+      params.clientPhone
     );
 
     let createdAppointment: Appointment | undefined;
@@ -286,7 +288,7 @@ export async function runClinicAiTurn(params: {
           collectedDate = args.date;
           collectedTime = args.time;
           collectedClientName = args.clientName;
-          collectedClientPhone = args.clientPhone;
+          collectedClientPhone = args.clientPhone || params.clientPhone;
 
           const validation = validateBookingRequest(clinic, appointments, {
             serviceName: args.serviceName ?? '',
