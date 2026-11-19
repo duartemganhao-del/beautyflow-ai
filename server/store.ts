@@ -94,6 +94,20 @@ function requirePool(): Pool {
   return pool;
 }
 
+function serializeJsonParam(value: unknown): string {
+  return JSON.stringify(value ?? null);
+}
+
+function parseJsonValue<T>(value: T | string | null | undefined, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 async function query<T extends QueryResultRow = QueryResultRow>(
   text: string,
   values: unknown[] = [],
@@ -310,7 +324,7 @@ export async function registerClinicAccount(input: {
     await client.query('BEGIN');
     await client.query(
       `INSERT INTO clinics (id, owner_email, profile) VALUES ($1, $2, $3)`,
-      [clinicId, cleanEmail, tenant.clinic]
+      [clinicId, cleanEmail, serializeJsonParam(tenant.clinic)]
     );
     await client.query(
       `INSERT INTO users (id, name, email, password_hash, role, clinic_ids, is_demo_account)
@@ -347,7 +361,7 @@ export async function createAdditionalClinicForUser(
   if (!user) throw new Error('Utilizador não encontrado.');
   await query(
     `INSERT INTO clinics (id, owner_email, profile) VALUES ($1, $2, $3)`,
-    [clinicId, tenant.ownerEmail ?? null, tenant.clinic]
+    [clinicId, tenant.ownerEmail ?? null, serializeJsonParam(tenant.clinic)]
   );
   const clinicIds = [...new Set([...user.clinicIds, clinicId])];
   await query('UPDATE users SET clinic_ids = $1 WHERE id = $2', [clinicIds, userId]);
@@ -372,12 +386,26 @@ async function getTenantRows(clinicId: string): Promise<ClinicTenantRecord | nul
   return {
     id: clinic.id,
     ownerEmail: clinic.owner_email ?? undefined,
-    clinic: normalizeClinicProfile(clinic.profile),
-    appointments: appointments.map((row) => row.payload),
-    leads: leads.map((row) => row.payload),
-    checklist: checklist[0]?.payload ?? [],
-    alerts: alerts.map((row) => row.payload),
-    whatsappThreads: Object.fromEntries(threads.map((row) => [row.phone, row.payload])),
+    clinic: normalizeClinicProfile(parseJsonValue<ClinicProfile>(clinic.profile, EMPTY_CLINIC)),
+    appointments: appointments.map((row) =>
+      parseJsonValue<Appointment>(row.payload, {} as Appointment)
+    ).filter((appointment) => Boolean(appointment?.id)),
+    leads: leads.map((row) =>
+      parseJsonValue<Lead>(row.payload, {} as Lead)
+    ).filter((lead) => Boolean(lead?.id)),
+    checklist: parseJsonValue<WhatsAppChecklistItem[]>(
+      checklist[0]?.payload,
+      []
+    ),
+    alerts: alerts.map((row) =>
+      parseJsonValue<StaffAlert>(row.payload, {} as StaffAlert)
+    ).filter((alert) => Boolean(alert?.id)),
+    whatsappThreads: Object.fromEntries(
+      threads.map((row) => [
+        row.phone,
+        parseJsonValue<WhatsAppThreadMessage[]>(row.payload, []),
+      ])
+    ),
   };
 }
 
@@ -473,7 +501,7 @@ export async function updateClinicWhatsAppActivation(
     whatsappPhoneNumberId: patch.whatsappPhoneNumberId?.trim() || undefined,
     whatsappActive: patch.whatsappActive,
   };
-  await query('UPDATE clinics SET profile = $1 WHERE id = $2', [tenant.clinic, clinicId]);
+  await query('UPDATE clinics SET profile = $1 WHERE id = $2', [serializeJsonParam(tenant.clinic), clinicId]);
   return tenant;
 }
 
@@ -484,7 +512,7 @@ export async function updateClinicDisplayWhatsAppNumber(
   const tenant = await getTenantRows(clinicId);
   if (!tenant) return null;
   tenant.clinic = { ...tenant.clinic, whatsappDisplayNumber: whatsappNumber.trim() };
-  await query('UPDATE clinics SET profile = $1 WHERE id = $2', [tenant.clinic, clinicId]);
+  await query('UPDATE clinics SET profile = $1 WHERE id = $2', [serializeJsonParam(tenant.clinic), clinicId]);
   return tenant;
 }
 
@@ -499,7 +527,7 @@ export async function updateTenantClinic(
     next.whatsappPhoneNumberId = tenant.clinic.whatsappPhoneNumberId;
     next.whatsappActive = tenant.clinic.whatsappActive;
   }
-  await query('UPDATE clinics SET profile = $1 WHERE id = $2', [next, clinicId]);
+  await query('UPDATE clinics SET profile = $1 WHERE id = $2', [serializeJsonParam(next), clinicId]);
   return { ...tenant, clinic: next };
 }
 
@@ -523,7 +551,7 @@ export async function saveTenantAppointments(
     for (const appointment of normalized) {
       await client.query(
         'INSERT INTO appointments (id, clinic_id, payload) VALUES ($1, $2, $3)',
-        [appointment.id, clinicId, appointment]
+        [appointment.id, clinicId, serializeJsonParam(appointment)]
       );
     }
     await client.query('COMMIT');
@@ -543,7 +571,7 @@ export async function addTenantAppointment(
   await query(
     `INSERT INTO appointments (id, clinic_id, payload) VALUES ($1, $2, $3)
      ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload`,
-    [normalized.id, clinicId, normalized]
+    [normalized.id, clinicId, serializeJsonParam(normalized)]
   );
 }
 
@@ -554,7 +582,7 @@ export async function saveTenantLeads(clinicId: string, leads: Lead[]): Promise<
     await client.query('DELETE FROM leads WHERE clinic_id = $1', [clinicId]);
     for (const lead of leads) {
       await client.query('INSERT INTO leads (id, clinic_id, payload) VALUES ($1, $2, $3)', [
-        lead.id, clinicId, lead,
+        lead.id, clinicId, serializeJsonParam(lead),
       ]);
     }
     await client.query('COMMIT');
@@ -586,7 +614,7 @@ export async function upsertLeadOptOutByPhone(
       notes: `${existing.notes} | Pedido automático de Opt-Out via WhatsApp.`,
     };
     await query('UPDATE leads SET payload = $1 WHERE id = $2 AND clinic_id = $3', [
-      updated, updated.id, clinicId,
+      serializeJsonParam(updated), updated.id, clinicId,
     ]);
     return updated;
   }
@@ -602,7 +630,7 @@ export async function upsertLeadOptOutByPhone(
     rgpdOptOut: true,
   };
   await query('INSERT INTO leads (id, clinic_id, payload) VALUES ($1, $2, $3)', [
-    created.id, clinicId, created,
+    created.id, clinicId, serializeJsonParam(created),
   ]);
   return created;
 }
@@ -614,13 +642,13 @@ export async function saveTenantChecklist(
   await query(
     `INSERT INTO checklists (clinic_id, payload) VALUES ($1, $2)
      ON CONFLICT (clinic_id) DO UPDATE SET payload = EXCLUDED.payload`,
-    [clinicId, checklist]
+    [clinicId, serializeJsonParam(checklist)]
   );
 }
 
 export async function addStaffAlert(alert: StaffAlert): Promise<void> {
   await query('INSERT INTO alerts (id, clinic_id, payload) VALUES ($1, $2, $3)', [
-    alert.id, alert.clinicId, alert,
+    alert.id, alert.clinicId, serializeJsonParam(alert),
   ]);
 }
 
@@ -629,7 +657,7 @@ export async function markAllAlertsRead(clinicId: string): Promise<StaffAlert[]>
   const alerts = tenant.alerts.map((alert) => ({ ...alert, read: true }));
   for (const alert of alerts) {
     await query('UPDATE alerts SET payload = $1 WHERE id = $2 AND clinic_id = $3', [
-      alert, alert.id, clinicId,
+      serializeJsonParam(alert), alert.id, clinicId,
     ]);
   }
   return alerts;
@@ -643,7 +671,7 @@ export async function markAlertRead(clinicId: string, alertId: string): Promise<
   const target = alerts.find((alert) => alert.id === alertId);
   if (target) {
     await query('UPDATE alerts SET payload = $1 WHERE id = $2 AND clinic_id = $3', [
-      target, target.id, clinicId,
+      serializeJsonParam(target), target.id, clinicId,
     ]);
   }
   return alerts;
@@ -666,7 +694,7 @@ export async function appendWhatsAppThreadTurn(
   await query(
     `INSERT INTO whatsapp_threads (clinic_id, phone, payload) VALUES ($1, $2, $3)
      ON CONFLICT (clinic_id, phone) DO UPDATE SET payload = EXCLUDED.payload`,
-    [clinicId, phone, updated]
+    [clinicId, phone, serializeJsonParam(updated)]
   );
 }
 
@@ -674,11 +702,11 @@ export async function getWhatsAppThread(
   clinicId: string,
   phone: string
 ): Promise<WhatsAppThreadMessage[]> {
-  const rows = await query<{ payload: WhatsAppThreadMessage[] }>(
+  const rows = await query<{ payload: WhatsAppThreadMessage[] | string | null }>(
     'SELECT payload FROM whatsapp_threads WHERE clinic_id = $1 AND phone = $2',
     [clinicId, phone]
   );
-  return rows[0]?.payload ?? [];
+  return parseJsonValue<WhatsAppThreadMessage[]>(rows[0]?.payload, []);
 }
 
 export async function hasProcessedWamid(wamid: string): Promise<boolean> {
@@ -698,7 +726,7 @@ export async function recordProcessedWamid(wamid: string): Promise<void> {
 
 export async function recordWebhookEvent(event: WhatsAppWebhookEvent): Promise<void> {
   await query('INSERT INTO webhook_events (id, clinic_id, payload) VALUES ($1, $2, $3)', [
-    event.id, event.clinicId, event,
+    event.id, event.clinicId, serializeJsonParam(event),
   ]);
   await query(
     `DELETE FROM webhook_events
@@ -713,13 +741,18 @@ export async function recordWebhookEvent(event: WhatsAppWebhookEvent): Promise<v
 export async function listWebhookEventsForClinic(
   clinicId?: string
 ): Promise<WhatsAppWebhookEvent[]> {
-  const rows = await query<{ payload: WhatsAppWebhookEvent | null }>(
+  const rows = await query<{ payload: WhatsAppWebhookEvent | string | null }>(
     clinicId
       ? 'SELECT payload FROM webhook_events WHERE clinic_id = $1 ORDER BY created_at DESC LIMIT 50'
       : 'SELECT payload FROM webhook_events ORDER BY created_at DESC LIMIT 50',
     clinicId ? [clinicId] : []
   );
   return rows
-    .map((row) => row?.payload)
+    .map((row) =>
+      parseJsonValue<WhatsAppWebhookEvent>(
+        row?.payload,
+        {} as WhatsAppWebhookEvent
+      )
+    )
     .filter((payload): payload is WhatsAppWebhookEvent => Boolean(payload));
 }

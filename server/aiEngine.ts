@@ -425,8 +425,13 @@ export async function runClinicAiTurn(params: {
       },
     };
   } catch (error) {
-    const errorMsg =
+    const rawError =
       error instanceof Error ? error.message : 'Erro inesperado ao contactar Gemini API.';
+    const isUnavailable =
+      /503|UNAVAILABLE|overloaded|alta procura/i.test(rawError);
+    const errorMsg = isUnavailable
+      ? 'Gemini temporariamente sobrecarregado (503 UNAVAILABLE). Resposta local ativada.'
+      : rawError;
     console.warn('Gemini API fallback activated:', errorMsg);
     return finalizeFallback(errorMsg);
   }
