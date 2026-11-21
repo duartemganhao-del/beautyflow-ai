@@ -10,7 +10,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { generateLeadFollowupDraft } from '../services/geminiService';
+import { generateLeadFollowupDraft, sendLeadFollowup } from '../services/geminiService';
 import type { ClinicProfile, Lead, LeadSource, LeadStatus } from '../types';
 
 interface LeadsViewProps {
@@ -47,6 +47,9 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
   const [draftSource, setDraftSource] = useState<'gemini' | 'local-fallback'>('local-fallback');
   const [isGenerating, setIsGenerating] = useState(false);
   const [copiedSuccess, setCopiedSuccess] = useState(false);
+  const [isSending, setIsSending] = useState(false);
+  const [sendMessage, setSendMessage] = useState<{ kind: 'success' | 'warning'; text: string } | null>(null);
+  const [waFallbackUrl, setWaFallbackUrl] = useState('');
 
   // New Lead modal state
   const [showNewLeadModal, setShowNewLeadModal] = useState(false);
@@ -76,6 +79,8 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
     setActiveLead(lead);
     setDraftMessage('');
     setCopiedSuccess(false);
+    setSendMessage(null);
+    setWaFallbackUrl('');
     setIsGenerating(true);
 
     const res = await generateLeadFollowupDraft(clinic, lead);
@@ -95,10 +100,38 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
     }
   };
 
-  const handleApproveAndSend = () => {
+  const handleApproveAndSend = async () => {
     if (!activeLead || !draftMessage.trim()) return;
-    onApproveFollowup(activeLead.id, draftMessage.trim());
-    setActiveLead(null);
+    setIsSending(true);
+    setSendMessage(null);
+    setWaFallbackUrl('');
+
+    try {
+      const result = await sendLeadFollowup(activeLead.id, draftMessage.trim());
+      if (result.ok) {
+        onApproveFollowup(activeLead.id, draftMessage.trim());
+        setSendMessage({ kind: 'success', text: 'Mensagem entregue pela Meta WhatsApp.' });
+        setTimeout(() => setActiveLead(null), 900);
+      } else if (result.windowExpired) {
+        setWaFallbackUrl(result.waUrl ?? '');
+        setSendMessage({
+          kind: 'warning',
+          text: result.error ?? 'A janela de 24 horas da Meta expirou.',
+        });
+      } else {
+        setSendMessage({
+          kind: 'warning',
+          text: result.error ?? 'Não foi possível enviar a mensagem pela Meta.',
+        });
+      }
+    } catch {
+      setSendMessage({
+        kind: 'warning',
+        text: 'Não foi possível comunicar com o servidor.',
+      });
+    } finally {
+      setIsSending(false);
+    }
   };
 
   const handleCreateNewLead = (e: React.FormEvent) => {
@@ -371,12 +404,34 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
               <textarea
                 id="followup-textarea"
                 rows={5}
-                disabled={isGenerating}
+                disabled={isGenerating || isSending}
                 value={isGenerating ? 'A redigir sugestão personalizada em PT-PT…' : draftMessage}
                 onChange={(e) => setDraftMessage(e.target.value)}
                 className="mt-1.5 w-full rounded-lg border border-[#E6E2DA] px-3.5 py-2.5 text-sm text-[#1E2422] leading-relaxed focus:border-[#233D33] focus:outline-none"
               />
             </div>
+
+            {sendMessage && (
+              <div
+                className={
+                  sendMessage.kind === 'success'
+                    ? 'rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900'
+                    : 'rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 space-y-2'
+                }
+              >
+                <p>{sendMessage.text}</p>
+                {waFallbackUrl && (
+                  <a
+                    href={waFallbackUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex rounded-md bg-[#233D33] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1A2F27]"
+                  >
+                    Abrir WhatsApp
+                  </a>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               <button
@@ -408,11 +463,11 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={isGenerating || !draftMessage.trim()}
-                  onClick={handleApproveAndSend}
+                  disabled={isGenerating || isSending || !draftMessage.trim()}
+                  onClick={() => void handleApproveAndSend()}
                   className="rounded-lg bg-[#233D33] px-4 py-2 text-xs font-medium text-white hover:bg-[#1A2F27] cursor-pointer disabled:opacity-50"
                 >
-                  Aprovar e Registar Envio (Simulação)
+                  {isSending ? 'A enviar...' : 'Aprovar e Enviar via WhatsApp'}
                 </button>
               </div>
             </div>

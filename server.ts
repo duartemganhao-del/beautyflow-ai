@@ -18,6 +18,7 @@ import {
 import {
   addStaffAlert,
   addTenantAppointment,
+  appendWhatsAppAssistantMessage,
   appendWhatsAppThreadTurn,
   createAdditionalClinicForUser,
   findTenantByPhoneNumberId,
@@ -163,7 +164,7 @@ async function sendMetaWhatsAppText(params: {
 }): Promise<{ ok: boolean; error?: string }> {
   try {
     const res = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(params.phoneNumberId)}/messages`,
+      `https://graph.facebook.com/v22.0/${encodeURIComponent(params.phoneNumberId)}/messages`,
       {
         method: 'POST',
         headers: {
@@ -983,6 +984,100 @@ async function startServer() {
 
     const result = await generateLeadFollowupWithAi(body.clinic, body.lead);
     res.json(result);
+  });
+
+  app.post('/api/leads/:id/send-followup', async (req, res) => {
+    const ctx = await resolveSessionContext(req);
+    if (!ctx.user) {
+      res.status(401).json({ error: 'Sessão expirada.' });
+      return;
+    }
+    if (ctx.user.role !== 'admin' && !ctx.user.clinicIds.includes(ctx.activeClinicId)) {
+      res.status(403).json({ error: 'Sem acesso a esta clínica.' });
+      return;
+    }
+
+    const leadId = String(req.params.id ?? '').trim();
+    const messageText = String((req.body as { messageText?: unknown })?.messageText ?? '').trim();
+    if (!leadId || !messageText) {
+      res.status(400).json({ error: 'Dados em falta para enviar o seguimento.' });
+      return;
+    }
+
+    const tenant = await getTenant(ctx.activeClinicId);
+    const lead = tenant.leads.find((item) => item.id === leadId);
+    if (!lead) {
+      res.status(404).json({ error: 'Lead não encontrado.' });
+      return;
+    }
+    if (lead.rgpdOptOut) {
+      res.status(403).json({
+        error: 'Este contacto tem Opt-Out RGPD ativo e não pode receber seguimentos.',
+      });
+      return;
+    }
+
+    const phoneNumberId = tenant.clinic.whatsappPhoneNumberId?.trim() || '';
+    const accessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim() || '';
+    if (!phoneNumberId || !accessToken) {
+      res.status(400).json({
+        error: 'WhatsApp não configurado: falta o phone_number_id da clínica ou o WHATSAPP_ACCESS_TOKEN.',
+      });
+      return;
+    }
+
+    const phone = normalizeInternationalPhone(lead.contact);
+    if (!phone) {
+      res.status(400).json({ error: 'O lead não tem um número de WhatsApp válido.' });
+      return;
+    }
+
+    const sent = await sendMetaWhatsAppText({
+      phoneNumberId,
+      accessToken,
+      to: phone,
+      text: messageText,
+    });
+    if (!sent.ok) {
+      const metaCode = sent.error ? metaErrorCode(sent.error) : undefined;
+      if (metaCode === 131047) {
+        const waUrl = `https://wa.me/${phone}?text=${encodeURIComponent(messageText)}`;
+        res.status(400).json({
+          error: 'A janela de 24 horas da Meta expirou. Não é possível enviar esta mensagem pela API.',
+          windowExpired: true,
+          waUrl,
+        });
+        return;
+      }
+      res.status(502).json({
+        error: sent.error || 'Falha ao enviar mensagem pela API da Meta.',
+      });
+      return;
+    }
+
+    const now = new Date();
+    const approvedAt = now.toISOString();
+    const updatedLead: Lead = {
+      ...lead,
+      status: 'Contactado',
+      lastContactDate: now.toISOString().slice(0, 10),
+      lastApprovedFollowup: {
+        message: messageText,
+        approvedAt,
+        approvedBy: ctx.user.name,
+      },
+    };
+    await saveTenantLeads(ctx.activeClinicId, [
+      updatedLead,
+      ...tenant.leads.filter((item) => item.id !== leadId),
+    ]);
+    await appendWhatsAppAssistantMessage(ctx.activeClinicId, phone, messageText);
+
+    res.json({
+      ok: true,
+      lead: updatedLead,
+      delivered: true,
+    });
   });
 
   // --- Official Meta WhatsApp Business Cloud API Webhooks & Diagnostics (Admin) ---

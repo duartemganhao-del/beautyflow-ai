@@ -721,6 +721,26 @@ export async function appendWhatsAppThreadTurn(
      SET payload = EXCLUDED.payload, updated_at = NOW()`,
     [clinicId, phone, serializeJsonParam(updated)]
   );
+}
+
+export async function appendWhatsAppAssistantMessage(
+  clinicId: string,
+  phone: string,
+  assistantText: string
+): Promise<void> {
+  const tenant = await getTenant(clinicId);
+  const thread = tenant.whatsappThreads[phone] ?? [];
+  const now = new Date().toISOString();
+  const updated = [
+    ...thread,
+    { role: 'assistant' as const, text: assistantText, timestamp: now },
+  ].slice(-20);
+  await query(
+    `INSERT INTO whatsapp_threads (clinic_id, phone, payload) VALUES ($1, $2, $3)
+     ON CONFLICT (clinic_id, phone) DO UPDATE
+     SET payload = EXCLUDED.payload, updated_at = NOW()`,
+    [clinicId, phone, serializeJsonParam(updated)]
+  );
   await query(
     'UPDATE whatsapp_threads SET updated_at = NOW() WHERE clinic_id = $1 AND phone = $2',
     [clinicId, phone]
@@ -781,8 +801,14 @@ function extractThreadClientName(messages: WhatsAppThreadMessage[], phone: strin
     if (message.role !== 'user') continue;
     const text = message.text.trim();
     const explicit =
-      /(?:chamo-me|o meu nome e|nome(?: e apelido)?[:\s]+|sou)\s+([A-Za-zÀ-ÿ]+(?:\s+[A-Za-zÀ-ÿ]+){0,3})/i.exec(text);
-    if (explicit) return explicit[1].trim();
+      /(?:chamo[\s-]*me|o meu nome (?:e|é)|nome(?: e apelido)?[:\s]+|sou)\s+([A-Za-zÀ-ÿ]+(?:\s+[A-Za-zÀ-ÿ]+){0,3})/iu.exec(text);
+    if (explicit) {
+      const name = explicit[1]
+        .trim()
+        .replace(/[.!?]+$/, '')
+        .split(/\s+/)[0];
+      if (name) return name.charAt(0).toUpperCase() + name.slice(1).toLower();
+    }
   }
 
   for (const message of messages) {
@@ -937,6 +963,13 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
           );
           continue;
         }
+      } else {
+        const cutoff48h = Date.now() - 48 * 60 * 60 * 1000;
+        const recent48h = thread.filter((message) => {
+          const timestamp = parseActivityTimestamp(message.timestamp);
+          return !timestamp || timestamp >= cutoff48h;
+        });
+        if (recent48h.length > 0) recentThread = recent48h;
       }
 
       const recentLastMessage = recentThread[recentThread.length - 1];

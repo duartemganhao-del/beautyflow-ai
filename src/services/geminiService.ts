@@ -323,6 +323,31 @@ export async function generateLeadFollowupDraft(
   }
 }
 
+export interface SendLeadFollowupResponse {
+  ok: boolean;
+  lead?: Lead;
+  delivered?: boolean;
+  error?: string;
+  windowExpired?: boolean;
+  waUrl?: string;
+}
+
+export async function sendLeadFollowup(
+  leadId: string,
+  messageText: string
+): Promise<SendLeadFollowupResponse> {
+  const response = await fetch(`/api/leads/${encodeURIComponent(leadId)}/send-followup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messageText }),
+  });
+  const body = await response.json().catch(() => ({})) as SendLeadFollowupResponse;
+  if (!response.ok) {
+    return body;
+  }
+  return body;
+}
+
 export async function fetchWhatsAppStatus(): Promise<WhatsAppConnectionStatus | null> {
   try {
     const res = await fetch('/api/whatsapp/status');
