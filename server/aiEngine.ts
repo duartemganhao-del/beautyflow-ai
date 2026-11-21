@@ -295,14 +295,14 @@ export async function runClinicAiTurn(params: {
             date: args.date ?? '',
             time: args.time ?? '',
             clientName: args.clientName ?? '',
-            clientPhone: args.clientPhone ?? '',
+            clientPhone: args.clientPhone || params.clientPhone || '',
           });
 
           if (validation.valid && validation.matchedService) {
             createdAppointment = {
               id: `apt-${Date.now().toString(36)}`,
               clientName: args.clientName.trim(),
-              clientPhone: args.clientPhone.trim(),
+              clientPhone: (args.clientPhone || params.clientPhone || '').trim(),
               serviceId: validation.matchedService.id,
               serviceName: validation.matchedService.name,
               durationMinutes: validation.matchedService.durationMinutes,

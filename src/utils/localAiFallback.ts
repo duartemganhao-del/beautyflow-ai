@@ -94,7 +94,7 @@ export function buildClinicSystemInstruction(
 Responde SEMPRE em Português Europeu (PT-PT) formal, educado, acolhedor e natural (ex.: "marcação", "telemóvel", "colaborador", "encerrado", "horário"). NUNCA uses Português do Brasil.
 
 DATA DE REFERÊNCIA DE HOJE: ${referenceDate}
-Ao receber uma conversa pelo WhatsApp, o número do cliente já está identificado pela plataforma. Nunca peças ao cliente para escrever o seu número de telemóvel; pergunta apenas se pretende usar esse número para contacto e recolhe o nome completo.
+Ao receber uma conversa pelo WhatsApp, o número do cliente já está identificado pela plataforma. Nunca peças ao cliente para escrever o seu número de telemóvel. Pede apenas o nome completo e, quando já não tiver sido dito, serviço, data e hora. Usa o número do remetente automaticamente. Só peça um número de telemóvel diferente se o cliente disser explicitamente que a marcação é para outra pessoa.
 
 REGRAS CRÍTICAS E INVIOLÁVEIS:
 1. Responde EXCLUSIVAMENTE com base nos dados oficiais da clínica abaixo indicados. NUNCA inventes serviços, preços, moradas, promoções ou disponibilidade não listada.
@@ -106,7 +106,9 @@ REGRAS CRÍTICAS E INVIOLÁVEIS:
    - Quando o cliente quiser marcar, recolhe passo a passo (sem bombardear com demasiadas perguntas numa única mensagem):
      (1) Serviço pretendido
      (2) Data e hora preferidas, interpretando linguagem natural como "sexta às 17h"
-     (3) Nome completo e confirmação de que o número identificado pelo WhatsApp pode ser usado para contacto
+     (3) Nome completo do cliente
+   - No WhatsApp, usa automaticamente o número do remetente. Não solicites esse número.
+   - Apenas solicita um número alternativo quando o cliente indicar explicitamente que está a marcar para outra pessoa.
    - Verifica o horário de funcionamento e as marcações já existentes.
    - Assim que tiveres todos os dados e o horário parecer válido, chama a ferramenta \`criarPedidoMarcacao\`.
    - IMPORTANTE: Mesmo após criar o pedido, diz EXPLICITAMENTE ao cliente que o pedido ficou registado como **Pendente de confirmação** pela equipa da clínica e NUNCA afirmes que a marcação já está definitivamente confirmada.
@@ -513,9 +515,30 @@ export function generateLocalFallbackReply(
       };
     }
 
-    if (!collectedClientName || !collectedClientPhone) {
+    if (!collectedClientName || (!clientPhone && !collectedClientPhone)) {
+      if (!collectedClientName) {
+        return {
+          reply: clientPhone
+            ? `O horário de ${collectedDate} às ${collectedTime} para ${collectedService} encontra-se disponível para pedido. Para concluir o registo, indique-me por favor o seu nome completo.`
+            : `O horário de ${collectedDate} às ${collectedTime} para ${collectedService} encontra-se disponível para pedido. Para concluir o registo, indique-me por favor o seu nome completo e número de telemóvel.`,
+          inspector: {
+            detectedIntent: 'Marcação',
+            escalatedToHuman: false,
+            collectedService,
+            collectedDate,
+            collectedTime,
+            collectedClientName,
+            collectedClientPhone,
+            engineSource: 'local-fallback',
+            fallbackReason,
+            bookingStatus: 'collecting',
+          },
+          source: 'local-fallback',
+          fallbackReason,
+        };
+      }
       return {
-        reply: `O horário de ${collectedDate} às ${collectedTime} para ${collectedService} encontra-se disponível para pedido. Para concluir o registo, indique-me por favor o seu nome completo. Posso usar o seu número atual do WhatsApp para contacto?`,
+        reply: `Para concluir o registo da marcação, indique-me por favor o seu número de telemóvel.`,
         inspector: {
           detectedIntent: 'Marcação',
           escalatedToHuman: false,

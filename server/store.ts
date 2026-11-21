@@ -550,9 +550,12 @@ export async function updateTenantClinic(
 
 function normalizeAppointment(appointment: Appointment): Appointment {
   const digits = appointment.clientPhone.replace(/\D/g, '');
+  const normalizedDigits = /^9\d{8}$/.test(digits)
+    ? `351${digits}`
+    : digits;
   return {
     ...appointment,
-    clientPhone: /^9\d{8}$/.test(digits) ? `351${digits}` : digits,
+    clientPhone: normalizedDigits ? `+${normalizedDigits}` : '',
   };
 }
 
