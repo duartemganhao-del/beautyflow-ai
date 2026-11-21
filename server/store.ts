@@ -176,8 +176,22 @@ export async function initializeDatabase(): Promise<void> {
       id TEXT PRIMARY KEY,
       clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
       payload JSONB NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      created_at TIMESTAMPTZ
     );
+    ALTER TABLE appointments
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+    ALTER TABLE appointments
+      ALTER COLUMN created_at DROP DEFAULT;
+    CREATE TABLE IF NOT EXISTS bookings (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+      payload JSONB NOT NULL,
+      created_at TIMESTAMPTZ
+    );
+    ALTER TABLE bookings
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+    ALTER TABLE bookings
+      ALTER COLUMN created_at DROP DEFAULT;
     CREATE INDEX IF NOT EXISTS appointments_clinic_id_idx ON appointments(clinic_id);
     CREATE TABLE IF NOT EXISTS leads (
       id TEXT PRIMARY KEY,
@@ -552,9 +566,13 @@ export async function saveTenantAppointments(
     await client.query('BEGIN');
     await client.query('DELETE FROM appointments WHERE clinic_id = $1', [clinicId]);
     for (const appointment of normalized) {
+      const createdAt =
+        parseActivityTimestamp(appointment.createdAt)
+          ? new Date(parseActivityTimestamp(appointment.createdAt)).toISOString()
+          : new Date().toISOString();
       await client.query(
-        'INSERT INTO appointments (id, clinic_id, payload) VALUES ($1, $2, $3)',
-        [appointment.id, clinicId, serializeJsonParam(appointment)]
+        'INSERT INTO appointments (id, clinic_id, payload, created_at) VALUES ($1, $2, $3, $4)',
+        [appointment.id, clinicId, serializeJsonParam(appointment), createdAt]
       );
     }
     await client.query('COMMIT');
@@ -571,10 +589,13 @@ export async function addTenantAppointment(
   appointment: Appointment
 ): Promise<void> {
   const normalized = normalizeAppointment(appointment);
+  const createdAt = new Date().toISOString();
   await query(
-    `INSERT INTO appointments (id, clinic_id, payload) VALUES ($1, $2, $3)
-     ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload`,
-    [normalized.id, clinicId, serializeJsonParam(normalized)]
+    `INSERT INTO appointments (id, clinic_id, payload, created_at) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (id) DO UPDATE
+     SET payload = EXCLUDED.payload,
+         created_at = COALESCE(appointments.created_at, EXCLUDED.created_at)`,
+    [normalized.id, clinicId, serializeJsonParam(normalized), createdAt]
   );
 }
 
@@ -839,28 +860,11 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         continue;
       }
 
-      const lastMessage = thread[thread.length - 1];
-      const lastMessageTimestamp = parseActivityTimestamp(lastMessage?.timestamp);
-
       const updatedTimestamp = threadRow.updated_at
         ? new Date(threadRow.updated_at).getTime()
         : 0;
       const validUpdatedTimestamp =
         Number.isFinite(updatedTimestamp) ? updatedTimestamp : 0;
-      const lastTurn = lastMessageTimestamp || validUpdatedTimestamp;
-
-      if (!lastTurn) {
-        console.log(
-          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=no_valid_activity_timestamp`
-        );
-        continue;
-      }
-      if (lastTurn > cutoff) {
-        console.log(
-          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=activity_less_than_15_minutes; lastActivity=${new Date(lastTurn).toISOString()}`
-        );
-        continue;
-      }
 
       const phone = normalizeLeadPhone(threadRow.phone);
       if (!phone) {
@@ -899,26 +903,14 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         ),
       ]);
 
-      const firstMessageTimestamp =
-        thread.length > 0
-          ? parseActivityTimestamp(thread[0]?.timestamp)
-          : 0;
-      const allUserText = thread
-        .filter((message) => message.role === 'user')
-        .map((message) => message.text)
-        .join(' ');
-      const normalizedText = allUserText
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toLowerCase();
-
-      const hasBooking = appointments.some((row) => {
+      let latestBookingTimestamp = 0;
+      for (const row of appointments) {
         const appointment = parseJsonValue<Appointment>(row.payload, {} as Appointment);
         if (
           !appointment?.clientPhone ||
           !leadPhonesMatch(appointment.clientPhone, phone)
         ) {
-          return false;
+          continue;
         }
 
         const payloadCreatedAt = (
@@ -927,43 +919,53 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
           (appointment as Appointment & { created_at?: string; timestamp?: string }).created_at ??
           (appointment as Appointment & { created_at?: string; timestamp?: string }).timestamp;
         const bookingCreatedTimestamp =
-          parseActivityTimestamp(payloadCreatedAt) ||
-          parseActivityTimestamp(row.created_at);
-        if (
-          firstMessageTimestamp &&
-          bookingCreatedTimestamp &&
-          bookingCreatedTimestamp >= firstMessageTimestamp
-        ) {
-          return true;
+          parseActivityTimestamp(row.created_at) ||
+          parseActivityTimestamp(payloadCreatedAt);
+        if (bookingCreatedTimestamp > latestBookingTimestamp) {
+          latestBookingTimestamp = bookingCreatedTimestamp;
         }
+      }
 
-        if (!appointment.date) return false;
-        const [year, month, day] = appointment.date.split('-');
-        const dateVariants = [
-          appointment.date,
-          day && month && year ? `${day}/${month}/${year}` : '',
-          day && month && year ? `${day}-${month}-${year}` : '',
-        ].filter(Boolean);
-        const dateMatches = dateVariants.some((dateVariant) =>
-          normalizedText.includes(
-            dateVariant.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-          )
+      let recentThread = thread;
+      if (latestBookingTimestamp) {
+        recentThread = thread.filter((message) =>
+          parseActivityTimestamp(message.timestamp) > latestBookingTimestamp
         );
-        const timeMatches = Boolean(
-          appointment.time &&
-          (
-            normalizedText.includes(appointment.time.toLowerCase()) ||
-            normalizedText.includes(appointment.time.replace(':', 'h').toLowerCase())
-          )
-        );
-        return dateMatches && (!appointment.time || timeMatches);
-      });
-      if (hasBooking) {
+        if (recentThread.length === 0) {
+          console.log(
+            `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=existing_booking; clinic=${resolvedClinicId}`
+          );
+          continue;
+        }
+      }
+
+      const recentLastMessage = recentThread[recentThread.length - 1];
+      const recentLastTimestamp = parseActivityTimestamp(recentLastMessage?.timestamp);
+      const recentLastTurn =
+        recentLastTimestamp ||
+        validUpdatedTimestamp;
+
+      if (!recentLastTurn) {
         console.log(
-          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=existing_booking; clinic=${resolvedClinicId}`
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=no_valid_activity_timestamp`
         );
         continue;
       }
+      if (recentLastTurn > cutoff) {
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=activity_less_than_15_minutes; lastActivity=${new Date(recentLastTurn).toISOString()}`
+        );
+        continue;
+      }
+
+      const allUserText = recentThread
+        .filter((message) => message.role === 'user')
+        .map((message) => message.text)
+        .join(' ');
+      const normalizedText = allUserText
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
 
       const hasActiveLead = leadRows.some((row) => {
         const lead = parseJsonValue<Lead>(row.payload, {} as Lead);
@@ -992,7 +994,7 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
       const today = new Date().toISOString().slice(0, 10);
       const lead: Lead = {
         id: `lead-wa-${resolvedClinicId}-${phoneSuffix}`,
-        name: extractThreadClientName(thread, threadRow.phone),
+        name: extractThreadClientName(recentThread, threadRow.phone),
         contact: `+${phone}`,
         source: 'WhatsApp',
         serviceOfInterest: serviceMatch?.name ||
