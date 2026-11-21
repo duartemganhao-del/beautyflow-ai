@@ -718,8 +718,23 @@ export async function getWhatsAppThread(
 }
 
 function normalizeLeadPhone(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  return /^9\d{8}$/.test(digits) ? `351${digits}` : digits;
+  let digits = phone.trim().replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (/^3519\d{8}$/.test(digits)) return digits;
+  if (/^9\d{8}$/.test(digits)) return `351${digits}`;
+  return digits;
+}
+
+function leadPhoneSuffix(phone: string): string {
+  const normalized = normalizeLeadPhone(phone);
+  return normalized.length > 9 ? normalized.slice(-9) : normalized;
+}
+
+function leadPhonesMatch(left: string, right: string): boolean {
+  const normalizedLeft = normalizeLeadPhone(left);
+  const normalizedRight = normalizeLeadPhone(right);
+  if (!normalizedLeft || !normalizedRight) return false;
+  return normalizedLeft === normalizedRight;
 }
 
 function extractThreadClientName(messages: WhatsAppThreadMessage[], phone: string): string {
@@ -747,58 +762,141 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
   let found = 0;
   let created = 0;
   try {
-    const threadRows = await query<{
+    const clinicRows = await query<{
+      id: string;
+      profile: ClinicProfile | string | null;
+    }>('SELECT id, profile FROM clinics');
+
+    const clinicById = new Map<string, ClinicProfile>();
+    const clinicByPhoneNumberId = new Map<string, string>();
+    const activeClinicIds: string[] = [];
+
+    for (const clinicRow of clinicRows) {
+      const id = clinicRow.id.trim();
+      const profile = parseJsonValue<ClinicProfile>(clinicRow.profile, {} as ClinicProfile);
+      clinicById.set(id, profile);
+      if (profile?.whatsappActive === true) activeClinicIds.push(id);
+
+      const phoneNumberId = profile?.whatsappPhoneNumberId?.trim();
+      if (phoneNumberId) {
+        clinicByPhoneNumberId.set(phoneNumberId.replace(/\D/g, ''), id);
+      }
+    }
+
+    const uniqueActiveClinicId =
+      activeClinicIds.length === 1 ? activeClinicIds[0] : undefined;
+
+    const allThreadRows = await query<{
       clinic_id: string;
       phone: string;
       payload: WhatsAppThreadMessage[] | string | null;
       updated_at: string | Date | null;
-    }>(
-      clinicId
-        ? `SELECT wt.clinic_id, wt.phone, wt.payload, wt.updated_at
-           FROM whatsapp_threads wt
-           WHERE wt.clinic_id = $1
-              OR wt.clinic_id = (
-                SELECT c.id
-                FROM clinics c
-                WHERE c.profile->>'whatsappPhoneNumberId' = $1
-                LIMIT 1
-              )`
-        : 'SELECT clinic_id, phone, payload, updated_at FROM whatsapp_threads',
-      clinicId ? [clinicId] : []
-    );
-    found = threadRows.length;
+    }>('SELECT clinic_id, phone, payload, updated_at FROM whatsapp_threads');
 
+    const resolvedScope = clinicId?.trim()
+      ? clinicById.has(clinicId.trim())
+        ? clinicId.trim()
+        : clinicByPhoneNumberId.get(clinicId.trim().replace(/\D/g, '')) ??
+          uniqueActiveClinicId
+      : undefined;
+
+    const threadRows = allThreadRows.filter((threadRow) => {
+      if (!resolvedScope) return !clinicId?.trim();
+
+      const rawClinicId = threadRow.clinic_id?.trim();
+      if (!rawClinicId) return false;
+      if (rawClinicId === resolvedScope) return true;
+      return clinicByPhoneNumberId.get(rawClinicId.replace(/\D/g, '')) === resolvedScope;
+    });
+
+    found = threadRows.length;
     const cutoff = Date.now() - 15 * 60 * 1000;
 
     for (const threadRow of threadRows) {
       const thread = parseJsonValue<WhatsAppThreadMessage[]>(threadRow.payload, []);
-      if (thread.length === 0) continue;
+      if (thread.length === 0) {
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=empty_message_payload`
+        );
+        continue;
+      }
 
+      const lastMessage = thread[thread.length - 1];
       const payloadLatest = thread.reduce((latest, message) => {
-        const timestamp = Date.parse(message.timestamp);
+        const timestampValue = message.timestamp?.trim();
+        if (!timestampValue) return latest;
+        const numericTimestamp = Number(timestampValue);
+        const timestamp = Number.isFinite(numericTimestamp)
+          ? (numericTimestamp < 100000000000 ? numericTimestamp * 1000 : numericTimestamp)
+          : Date.parse(timestampValue);
         return Number.isFinite(timestamp) ? Math.max(latest, timestamp) : latest;
       }, 0);
+
+      let lastMessageTimestamp = 0;
+      if (lastMessage?.timestamp) {
+        const timestampValue = lastMessage.timestamp.trim();
+        const numericTimestamp = Number(timestampValue);
+        lastMessageTimestamp = Number.isFinite(numericTimestamp)
+          ? (numericTimestamp < 100000000000 ? numericTimestamp * 1000 : numericTimestamp)
+          : Date.parse(timestampValue);
+        if (!Number.isFinite(lastMessageTimestamp)) lastMessageTimestamp = 0;
+      }
+
+      const effectivePayloadLatest = lastMessageTimestamp || payloadLatest;
       const updatedTimestamp = threadRow.updated_at
         ? new Date(threadRow.updated_at).getTime()
         : 0;
-      const lastTurn =
-        payloadLatest || updatedTimestamp
-          ? Math.max(payloadLatest, Number.isFinite(updatedTimestamp) ? updatedTimestamp : 0)
-          : 0;
-      if (!lastTurn || lastTurn > cutoff) continue;
+      const validUpdatedTimestamp =
+        Number.isFinite(updatedTimestamp) ? updatedTimestamp : 0;
+      const lastTurn = Math.max(effectivePayloadLatest, validUpdatedTimestamp);
+
+      if (!lastTurn) {
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=no_valid_activity_timestamp`
+        );
+        continue;
+      }
+      if (lastTurn > cutoff) {
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=activity_less_than_15_minutes; lastActivity=${new Date(lastTurn).toISOString()}`
+        );
+        continue;
+      }
 
       const phone = normalizeLeadPhone(threadRow.phone);
-      const phoneSuffix = phone.replace(/^351/, '').slice(-9);
+      if (!phone) {
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=invalid_phone_number`
+        );
+        continue;
+      }
+      const phoneSuffix = leadPhoneSuffix(phone);
+
+      const rawClinicId = threadRow.clinic_id?.trim();
+      let resolvedClinicId =
+        rawClinicId && clinicById.has(rawClinicId)
+          ? rawClinicId
+          : clinicByPhoneNumberId.get(rawClinicId?.replace(/\D/g, '') ?? '');
+      if (!resolvedClinicId && uniqueActiveClinicId) {
+        resolvedClinicId = uniqueActiveClinicId;
+      }
+
+      if (!resolvedClinicId) {
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=clinic_not_resolved; threadClinicId=${rawClinicId || 'empty'}`
+        );
+        continue;
+      }
 
       const [tenant, appointments, leadRows] = await Promise.all([
-        getTenant(threadRow.clinic_id),
+        getTenant(resolvedClinicId),
         query<{ payload: Appointment | string | null }>(
           'SELECT payload FROM appointments WHERE clinic_id = $1',
-          [threadRow.clinic_id]
+          [resolvedClinicId]
         ),
         query<{ payload: Lead | string | null }>(
           'SELECT payload FROM leads WHERE clinic_id = $1',
-          [threadRow.clinic_id]
+          [resolvedClinicId]
         ),
       ]);
 
@@ -806,22 +904,31 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         const appointment = parseJsonValue<Appointment>(row.payload, {} as Appointment);
         return Boolean(
           appointment?.clientPhone &&
-          normalizeLeadPhone(appointment.clientPhone).replace(/^351/, '').slice(-9) === phoneSuffix
+          leadPhonesMatch(appointment.clientPhone, phone)
         );
       });
-      if (hasBooking) continue;
+      if (hasBooking) {
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=existing_booking; clinic=${resolvedClinicId}`
+        );
+        continue;
+      }
 
       const hasActiveLead = leadRows.some((row) => {
         const lead = parseJsonValue<Lead>(row.payload, {} as Lead);
         if (!lead?.contact) return false;
-        const samePhone =
-          normalizeLeadPhone(lead.contact).replace(/^351/, '').slice(-9) === phoneSuffix;
+        const samePhone = leadPhonesMatch(lead.contact, phone);
         return samePhone &&
           !lead.rgpdOptOut &&
           lead.status !== 'Convertido em Marcação' &&
           lead.status !== 'Não Contactar (RGPD)';
       });
-      if (hasActiveLead) continue;
+      if (hasActiveLead) {
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=existing_active_lead; clinic=${resolvedClinicId}`
+        );
+        continue;
+      }
 
       const allUserText = thread
         .filter((message) => message.role === 'user')
@@ -841,7 +948,7 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
 
       const today = new Date().toISOString().slice(0, 10);
       const lead: Lead = {
-        id: `lead-wa-${threadRow.clinic_id}-${phoneSuffix}`,
+        id: `lead-wa-${resolvedClinicId}-${phoneSuffix}`,
         name: extractThreadClientName(thread, threadRow.phone),
         contact: `+${phone}`,
         source: 'WhatsApp',
@@ -857,9 +964,18 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         `INSERT INTO leads (id, clinic_id, payload) VALUES ($1, $2, $3)
          ON CONFLICT (id) DO NOTHING
          RETURNING id`,
-        [lead.id, threadRow.clinic_id, serializeJsonParam(lead)]
+        [lead.id, resolvedClinicId, serializeJsonParam(lead)]
       );
-      created += inserted.length;
+      if (inserted.length > 0) {
+        created += inserted.length;
+        console.log(
+          `[WhatsApp Lead Sync] created lead=${lead.id} clinic=${resolvedClinicId}`
+        );
+      } else {
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=lead_insert_conflict; clinic=${resolvedClinicId}`
+        );
+      }
     }
     return created;
   } finally {
