@@ -737,6 +737,24 @@ function leadPhonesMatch(left: string, right: string): boolean {
   return normalizedLeft === normalizedRight;
 }
 
+function parseActivityTimestamp(value: unknown): number {
+  if (typeof value !== 'string' && typeof value !== 'number') return 0;
+  const text = String(value).trim();
+  if (!text) return 0;
+
+  const numericTimestamp = Number(text);
+  if (Number.isFinite(numericTimestamp)) {
+    const milliseconds =
+      numericTimestamp < 100000000000
+        ? numericTimestamp * 1000
+        : numericTimestamp;
+    return milliseconds;
+  }
+
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 function extractThreadClientName(messages: WhatsAppThreadMessage[], phone: string): string {
   for (const message of messages) {
     if (message.role !== 'user') continue;
@@ -822,15 +840,7 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
       }
 
       const lastMessage = thread[thread.length - 1];
-      let lastMessageTimestamp = 0;
-      if (lastMessage?.timestamp) {
-        const timestampValue = lastMessage.timestamp.trim();
-        const numericTimestamp = Number(timestampValue);
-        lastMessageTimestamp = Number.isFinite(numericTimestamp)
-          ? (numericTimestamp < 100000000000 ? numericTimestamp * 1000 : numericTimestamp)
-          : Date.parse(timestampValue);
-        if (!Number.isFinite(lastMessageTimestamp)) lastMessageTimestamp = 0;
-      }
+      const lastMessageTimestamp = parseActivityTimestamp(lastMessage?.timestamp);
 
       const updatedTimestamp = threadRow.updated_at
         ? new Date(threadRow.updated_at).getTime()
@@ -879,8 +889,8 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
 
       const [tenant, appointments, leadRows] = await Promise.all([
         getTenant(resolvedClinicId),
-        query<{ payload: Appointment | string | null }>(
-          'SELECT payload FROM appointments WHERE clinic_id = $1',
+        query<{ payload: Appointment | string | null; created_at: string | Date | null }>(
+          'SELECT payload, created_at FROM appointments WHERE clinic_id = $1',
           [resolvedClinicId]
         ),
         query<{ payload: Lead | string | null }>(
@@ -889,12 +899,64 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         ),
       ]);
 
+      const firstMessageTimestamp =
+        thread.length > 0
+          ? parseActivityTimestamp(thread[0]?.timestamp)
+          : 0;
+      const allUserText = thread
+        .filter((message) => message.role === 'user')
+        .map((message) => message.text)
+        .join(' ');
+      const normalizedText = allUserText
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+
       const hasBooking = appointments.some((row) => {
         const appointment = parseJsonValue<Appointment>(row.payload, {} as Appointment);
-        return Boolean(
-          appointment?.clientPhone &&
-          leadPhonesMatch(appointment.clientPhone, phone)
+        if (
+          !appointment?.clientPhone ||
+          !leadPhonesMatch(appointment.clientPhone, phone)
+        ) {
+          return false;
+        }
+
+        const payloadCreatedAt = (
+          appointment as Appointment & { created_at?: string; timestamp?: string }
+        ).createdAt ??
+          (appointment as Appointment & { created_at?: string; timestamp?: string }).created_at ??
+          (appointment as Appointment & { created_at?: string; timestamp?: string }).timestamp;
+        const bookingCreatedTimestamp =
+          parseActivityTimestamp(payloadCreatedAt) ||
+          parseActivityTimestamp(row.created_at);
+        if (
+          firstMessageTimestamp &&
+          bookingCreatedTimestamp &&
+          bookingCreatedTimestamp >= firstMessageTimestamp
+        ) {
+          return true;
+        }
+
+        if (!appointment.date) return false;
+        const [year, month, day] = appointment.date.split('-');
+        const dateVariants = [
+          appointment.date,
+          day && month && year ? `${day}/${month}/${year}` : '',
+          day && month && year ? `${day}-${month}-${year}` : '',
+        ].filter(Boolean);
+        const dateMatches = dateVariants.some((dateVariant) =>
+          normalizedText.includes(
+            dateVariant.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+          )
         );
+        const timeMatches = Boolean(
+          appointment.time &&
+          (
+            normalizedText.includes(appointment.time.toLowerCase()) ||
+            normalizedText.includes(appointment.time.replace(':', 'h').toLowerCase())
+          )
+        );
+        return dateMatches && (!appointment.time || timeMatches);
       });
       if (hasBooking) {
         console.log(
@@ -919,14 +981,6 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         continue;
       }
 
-      const allUserText = thread
-        .filter((message) => message.role === 'user')
-        .map((message) => message.text)
-        .join(' ');
-      const normalizedText = allUserText
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toLowerCase();
       const intentMatch =
         /marc|agend|reserv|sexta|sabado|domingo|segunda|terca|quarta|quinta|data|horario|hora|tratamento|massagem|limpeza|peeling|laser|radiofrequencia/i.test(normalizedText);
       const serviceMatch = tenant.clinic.services.find((service) =>
