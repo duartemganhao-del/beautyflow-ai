@@ -33,12 +33,14 @@ import {
   listWebhookEventsForClinic,
   markAlertRead,
   markAllAlertsRead,
+  markLeadConvertedByPhone,
   recordProcessedWamid,
   recordWebhookEvent,
   registerClinicAccount,
   saveTenantAppointments,
   saveTenantChecklist,
   saveTenantLeads,
+  syncAbandonedWhatsAppThreadsToLeads,
   type StoredUser,
   tenantExists,
   updateClinicDisplayWhatsAppNumber,
@@ -133,6 +135,11 @@ async function buildBootstrapPayload(
   user: StoredUser | null,
   activeClinicId: string
 ): Promise<BootstrapResponse> {
+  if (user) {
+    await syncAbandonedWhatsAppThreadsToLeads(
+      user.role === 'admin' ? undefined : activeClinicId
+    );
+  }
   const tenant = await getTenant(activeClinicId);
   return {
     user: user ? getPublicUser(user) : null,
@@ -360,6 +367,7 @@ async function processInboundWhatsAppMessages(
 
     if (aiResult.createdAppointment) {
       await addTenantAppointment(tenant.id, aiResult.createdAppointment);
+      await markLeadConvertedByPhone(tenant.id, msg.from);
     }
     if (aiResult.createdAlert) {
       await addStaffAlert(aiResult.createdAlert);
@@ -402,6 +410,13 @@ async function processInboundWhatsAppMessages(
 
 async function startServer() {
   await initializeDatabase();
+  await syncAbandonedWhatsAppThreadsToLeads();
+  const leadSyncInterval = setInterval(() => {
+    void syncAbandonedWhatsAppThreadsToLeads().catch((error) => {
+      console.error('Falha ao sincronizar leads abandonados do WhatsApp:', error);
+    });
+  }, 2 * 60 * 1000);
+  leadSyncInterval.unref();
   const app = express();
 
   app.use(
@@ -686,6 +701,9 @@ async function startServer() {
       appointment.id === updatedAppointment.id ? updatedAppointment : appointment
     );
     await saveTenantAppointments(ctx.activeClinicId, nextAppointments);
+    if (status === 'Confirmado' || status === 'Concluído') {
+      await markLeadConvertedByPhone(ctx.activeClinicId, updatedAppointment.clientPhone);
+    }
 
     if (status !== 'Confirmado' && status !== 'Cancelado') {
       res.json({
@@ -826,6 +844,19 @@ async function startServer() {
       appointment: updatedAppointment,
       whatsapp: { sent: false, warning: deliveryError },
     });
+  });
+
+  app.get('/api/leads', async (req, res) => {
+    const ctx = await resolveSessionContext(req);
+    if (!ctx.user) {
+      res.status(401).json({ error: 'Sessão expirada.' });
+      return;
+    }
+    await syncAbandonedWhatsAppThreadsToLeads(
+      ctx.user.role === 'admin' ? undefined : ctx.activeClinicId
+    );
+    const tenant = await getTenant(ctx.activeClinicId);
+    res.json({ leads: tenant.leads });
   });
 
   app.put('/api/leads', async (req, res) => {

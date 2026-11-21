@@ -201,8 +201,11 @@ export async function initializeDatabase(): Promise<void> {
       clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
       phone TEXT NOT NULL,
       payload JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (clinic_id, phone)
     );
+    ALTER TABLE whatsapp_threads
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
     CREATE TABLE IF NOT EXISTS webhook_events (
       id TEXT PRIMARY KEY,
       clinic_id TEXT NOT NULL,
@@ -693,8 +696,13 @@ export async function appendWhatsAppThreadTurn(
   ].slice(-20);
   await query(
     `INSERT INTO whatsapp_threads (clinic_id, phone, payload) VALUES ($1, $2, $3)
-     ON CONFLICT (clinic_id, phone) DO UPDATE SET payload = EXCLUDED.payload`,
+     ON CONFLICT (clinic_id, phone) DO UPDATE
+     SET payload = EXCLUDED.payload, updated_at = NOW()`,
     [clinicId, phone, serializeJsonParam(updated)]
+  );
+  await query(
+    'UPDATE whatsapp_threads SET updated_at = NOW() WHERE clinic_id = $1 AND phone = $2',
+    [clinicId, phone]
   );
 }
 
@@ -707,6 +715,162 @@ export async function getWhatsAppThread(
     [clinicId, phone]
   );
   return parseJsonValue<WhatsAppThreadMessage[]>(rows[0]?.payload, []);
+}
+
+function normalizeLeadPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  return /^9\d{8}$/.test(digits) ? `351${digits}` : digits;
+}
+
+function extractThreadClientName(messages: WhatsAppThreadMessage[], phone: string): string {
+  for (const message of messages) {
+    if (message.role !== 'user') continue;
+    const text = message.text.trim();
+    const explicit =
+      /(?:chamo-me|o meu nome e|nome(?: e apelido)?[:\s]+|sou)\s+([A-Za-zÀ-ÿ]+(?:\s+[A-Za-zÀ-ÿ]+){0,3})/i.exec(text);
+    if (explicit) return explicit[1].trim();
+  }
+
+  for (const message of messages) {
+    if (message.role !== 'user') continue;
+    const text = message.text.trim();
+    if (/^[A-Za-zÀ-ÿ]+(?:\s+[A-Za-zÀ-ÿ]+){0,2}[.!?]?$/u.test(text) && text.length <= 50) {
+      return text.replace(/[.!?]$/, '').trim();
+    }
+  }
+  return `Cliente WhatsApp ${phone.replace(/^351/, '').slice(-9)}`;
+}
+
+export async function syncAbandonedWhatsAppThreadsToLeads(
+  clinicId?: string
+): Promise<number> {
+  const threadRows = await query<{
+    clinic_id: string;
+    phone: string;
+    payload: WhatsAppThreadMessage[] | string | null;
+    updated_at: string | Date;
+  }>(
+    clinicId
+      ? 'SELECT clinic_id, phone, payload, updated_at FROM whatsapp_threads WHERE clinic_id = $1'
+      : 'SELECT clinic_id, phone, payload, updated_at FROM whatsapp_threads',
+    clinicId ? [clinicId] : []
+  );
+
+  let created = 0;
+  const cutoff = Date.now() - 15 * 60 * 1000;
+
+  for (const threadRow of threadRows) {
+    const thread = parseJsonValue<WhatsAppThreadMessage[]>(threadRow.payload, []);
+    if (thread.length === 0) continue;
+
+    const payloadLatest = thread.reduce((latest, message) => {
+      const timestamp = Date.parse(message.timestamp);
+      return Number.isFinite(timestamp) ? Math.max(latest, timestamp) : latest;
+    }, 0);
+    const updatedTimestamp = threadRow.updated_at
+      ? new Date(threadRow.updated_at).getTime()
+      : 0;
+    const lastTurn = Math.max(payloadLatest, updatedTimestamp);
+    if (!lastTurn || lastTurn > cutoff) continue;
+
+    const phone = normalizeLeadPhone(threadRow.phone);
+    const phoneSuffix = phone.replace(/^351/, '').slice(-9);
+
+    const [tenant, appointments, leadRows] = await Promise.all([
+      getTenant(threadRow.clinic_id),
+      query<{ payload: Appointment | string | null }>(
+        'SELECT payload FROM appointments WHERE clinic_id = $1',
+        [threadRow.clinic_id]
+      ),
+      query<{ payload: Lead | string | null }>(
+        'SELECT payload FROM leads WHERE clinic_id = $1',
+        [threadRow.clinic_id]
+      ),
+    ]);
+
+    const hasBooking = appointments.some((row) => {
+      const appointment = parseJsonValue<Appointment>(row.payload, {} as Appointment);
+      return Boolean(
+        appointment?.clientPhone &&
+        normalizeLeadPhone(appointment.clientPhone).replace(/^351/, '').slice(-9) === phoneSuffix
+      );
+    });
+    if (hasBooking) continue;
+
+    const hasActiveLead = leadRows.some((row) => {
+      const lead = parseJsonValue<Lead>(row.payload, {} as Lead);
+      if (!lead?.contact) return false;
+      const samePhone =
+        normalizeLeadPhone(lead.contact).replace(/^351/, '').slice(-9) === phoneSuffix;
+      return samePhone &&
+        !lead.rgpdOptOut &&
+        lead.status !== 'Convertido em Marcação' &&
+        lead.status !== 'Não Contactar (RGPD)';
+    });
+    if (hasActiveLead) continue;
+
+    const allUserText = thread
+      .filter((message) => message.role === 'user')
+      .map((message) => message.text)
+      .join(' ');
+    const normalizedText = allUserText
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    const intentMatch =
+      /marc|agend|reserv|sexta|sabado|domingo|segunda|terca|quarta|quinta|data|horario|hora|tratamento|massagem|limpeza|peeling|laser|radiofrequencia/i.test(normalizedText);
+    const serviceMatch = tenant.clinic.services.find((service) =>
+      normalizedText.includes(
+        service.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+      )
+    );
+
+    const today = new Date().toISOString().slice(0, 10);
+    const lead: Lead = {
+      id: `lead-wa-${threadRow.clinic_id}-${phoneSuffix}`,
+      name: extractThreadClientName(thread, threadRow.phone),
+      contact: `+${phone}`,
+      source: 'WhatsApp',
+      serviceOfInterest: serviceMatch?.name ||
+        (intentMatch ? allUserText.trim().slice(0, 120) : 'Informações gerais'),
+      lastContactDate: today,
+      notes: `Lead recuperado automaticamente de conversa WhatsApp abandonada há mais de 15 minutos.\nResumo: ${allUserText.trim().slice(0, 500)}`,
+      status: intentMatch ? 'Aguarda Seguimento' : 'Novo Interesse',
+      rgpdOptOut: false,
+    };
+
+    await query(
+      `INSERT INTO leads (id, clinic_id, payload) VALUES ($1, $2, $3)
+       ON CONFLICT (id) DO NOTHING`,
+      [lead.id, threadRow.clinic_id, serializeJsonParam(lead)]
+    );
+    created++;
+  }
+  return created;
+}
+
+export async function markLeadConvertedByPhone(
+  clinicId: string,
+  phone: string
+): Promise<void> {
+  const tenant = await getTenant(clinicId);
+  const suffix = normalizeLeadPhone(phone).replace(/^351/, '').slice(-9);
+  for (const lead of tenant.leads) {
+    if (
+      lead.contact &&
+      normalizeLeadPhone(lead.contact).replace(/^351/, '').slice(-9) === suffix
+    ) {
+      await query('UPDATE leads SET payload = $1 WHERE id = $2 AND clinic_id = $3', [
+        serializeJsonParam({
+          ...lead,
+          status: 'Convertido em Marcação',
+          lastContactDate: new Date().toISOString().slice(0, 10),
+        }),
+        lead.id,
+        clinicId,
+      ]);
+    }
+  }
 }
 
 export async function hasProcessedWamid(wamid: string): Promise<boolean> {
