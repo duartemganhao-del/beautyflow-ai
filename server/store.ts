@@ -875,7 +875,7 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
     });
 
     found = threadRows.length;
-    const cutoff = Date.now() - 15 * 60 * 1000;
+    const cutoff = Date.now() - 12 * 60 * 60 * 1000;
 
     for (const threadRow of threadRows) {
       const thread = parseJsonValue<WhatsAppThreadMessage[]>(threadRow.payload, []);
@@ -986,7 +986,7 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
       }
       if (recentLastTurn > cutoff) {
         console.log(
-          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=activity_less_than_15_minutes; lastActivity=${new Date(recentLastTurn).toISOString()}`
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=activity_less_than_12_hours; lastActivity=${new Date(recentLastTurn).toISOString()}`
         );
         continue;
       }
@@ -1033,7 +1033,7 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         serviceOfInterest: serviceMatch?.name ||
           (intentMatch ? allUserText.trim().slice(0, 120) : 'Informações gerais'),
         lastContactDate: today,
-        notes: `Lead recuperado automaticamente de conversa WhatsApp abandonada há mais de 15 minutos.\nResumo: ${allUserText.trim().slice(0, 500)}`,
+        notes: `Lead recuperado automaticamente de conversa WhatsApp abandonada há mais de 12 horas.\nResumo: ${allUserText.trim().slice(0, 500)}`,
         status: intentMatch ? 'Aguarda Seguimento' : 'Novo Interesse',
         rgpdOptOut: false,
       };
