@@ -822,16 +822,6 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
       }
 
       const lastMessage = thread[thread.length - 1];
-      const payloadLatest = thread.reduce((latest, message) => {
-        const timestampValue = message.timestamp?.trim();
-        if (!timestampValue) return latest;
-        const numericTimestamp = Number(timestampValue);
-        const timestamp = Number.isFinite(numericTimestamp)
-          ? (numericTimestamp < 100000000000 ? numericTimestamp * 1000 : numericTimestamp)
-          : Date.parse(timestampValue);
-        return Number.isFinite(timestamp) ? Math.max(latest, timestamp) : latest;
-      }, 0);
-
       let lastMessageTimestamp = 0;
       if (lastMessage?.timestamp) {
         const timestampValue = lastMessage.timestamp.trim();
@@ -842,13 +832,12 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         if (!Number.isFinite(lastMessageTimestamp)) lastMessageTimestamp = 0;
       }
 
-      const effectivePayloadLatest = lastMessageTimestamp || payloadLatest;
       const updatedTimestamp = threadRow.updated_at
         ? new Date(threadRow.updated_at).getTime()
         : 0;
       const validUpdatedTimestamp =
         Number.isFinite(updatedTimestamp) ? updatedTimestamp : 0;
-      const lastTurn = Math.max(effectivePayloadLatest, validUpdatedTimestamp);
+      const lastTurn = lastMessageTimestamp || validUpdatedTimestamp;
 
       if (!lastTurn) {
         console.log(
