@@ -810,7 +810,7 @@ function extractThreadClientName(messages: WhatsAppThreadMessage[], phone: strin
         .trim()
         .replace(/[.!?]+$/, '')
         .split(/\s+/)[0];
-      if (name) return name.charAt(0).toUpperCase() + name.slice(1).toLower();
+      if (name) return name.charAt(0).toUpperCase() + name.slice(1).toLowerCase();
     }
   }
 

@@ -74,6 +74,14 @@ const __dirname = path.dirname(__filename);
 
 const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
+process.on('unhandledRejection', (error) => {
+  console.error('Unhandled promise rejection:', error);
+});
+
+process.on('uncaughtException', (error) => {
+  console.error('Uncaught exception:', error);
+});
+
 interface RequestWithRawBody extends Request {
   rawBody?: Buffer;
 }
@@ -411,14 +419,24 @@ async function processInboundWhatsAppMessages(
 
 async function startServer() {
   await initializeDatabase();
-  await syncAbandonedWhatsAppThreadsToLeads();
-  const leadSyncInterval = setInterval(() => {
-    void syncAbandonedWhatsAppThreadsToLeads().catch((error) => {
+  try {
+    await syncAbandonedWhatsAppThreadsToLeads();
+  } catch (error) {
+    console.error('Falha ao sincronizar leads abandonados do WhatsApp:', error);
+  }
+  const leadSyncInterval = setInterval(async () => {
+    try {
+      await syncAbandonedWhatsAppThreadsToLeads();
+    } catch (error) {
       console.error('Falha ao sincronizar leads abandonados do WhatsApp:', error);
-    });
+    }
   }, 2 * 60 * 1000);
   leadSyncInterval.unref();
   const app = express();
+
+  app.get('/health', (_req, res) => {
+    res.status(200).json({ ok: true });
+  });
 
   app.use(
     express.json({
