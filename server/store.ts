@@ -829,6 +829,7 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
 ): Promise<number> {
   let found = 0;
   let created = 0;
+  let updated = 0;
   try {
     const clinicRows = await query<{
       id: string;
@@ -888,12 +889,6 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         );
         continue;
       }
-
-      const updatedTimestamp = threadRow.updated_at
-        ? new Date(threadRow.updated_at).getTime()
-        : 0;
-      const validUpdatedTimestamp =
-        Number.isFinite(updatedTimestamp) ? updatedTimestamp : 0;
 
       const phone = normalizeLeadPhone(threadRow.phone);
       if (!phone) {
@@ -975,21 +970,20 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         if (recent48h.length > 0) recentThread = recent48h;
       }
 
-      const recentLastMessage = recentThread[recentThread.length - 1];
-      const recentLastTimestamp = parseActivityTimestamp(recentLastMessage?.timestamp);
-      const recentLastTurn =
-        recentLastTimestamp ||
-        validUpdatedTimestamp;
+      const latestUserMessage = [...recentThread]
+        .reverse()
+        .find((message) => message.role === 'user');
+      const latestUserTimestamp = parseActivityTimestamp(latestUserMessage?.timestamp);
 
-      if (!recentLastTurn) {
+      if (!latestUserTimestamp) {
         console.log(
           `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=no_valid_activity_timestamp`
         );
         continue;
       }
-      if (recentLastTurn > cutoff) {
+      if (latestUserTimestamp > cutoff) {
         console.log(
-          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=activity_less_than_12_hours; lastActivity=${new Date(recentLastTurn).toISOString()}`
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=activity_less_than_12_hours; lastActivity=${new Date(latestUserTimestamp).toISOString()}`
         );
         continue;
       }
@@ -1003,18 +997,47 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
         .replace(/[\u0300-\u036f]/g, '')
         .toLowerCase();
 
-      const hasActiveLead = leadRows.some((row) => {
+      const matchingLeadRow = leadRows.find((row) => {
         const lead = parseJsonValue<Lead>(row.payload, {} as Lead);
-        if (!lead?.contact) return false;
-        const samePhone = leadPhonesMatch(lead.contact, phone);
-        return samePhone &&
-          !lead.rgpdOptOut &&
-          lead.status !== 'Convertido em Marcação' &&
-          lead.status !== 'Não Contactar (RGPD)';
+        return Boolean(lead?.contact && leadPhonesMatch(lead.contact, phone));
       });
-      if (hasActiveLead) {
+      const existingLead = matchingLeadRow
+        ? parseJsonValue<Lead & {
+            updated_at?: string;
+            updatedAt?: string;
+            last_contact_at?: string;
+          }>(matchingLeadRow.payload, {} as Lead)
+        : undefined;
+      const preciseLeadActivity = existingLead?.last_contact_at ??
+        existingLead?.lastContactAt ??
+        existingLead?.updated_at ??
+        existingLead?.updatedAt;
+      const lastContactDate = existingLead?.lastContactDate;
+      const leadActivityTimestamp = parseActivityTimestamp(
+        preciseLeadActivity ?? lastContactDate
+      );
+      const isDateOnly = Boolean(
+        !preciseLeadActivity && lastContactDate && /^\d{4}-\d{2}-\d{2}$/.test(lastContactDate)
+      );
+      const isNewConversation = existingLead
+        ? isDateOnly && lastContactDate
+          ? new Date(latestUserTimestamp).toISOString().slice(0, 10) > lastContactDate
+          : latestUserTimestamp > leadActivityTimestamp
+        : true;
+
+      if (existingLead?.rgpdOptOut || existingLead?.status === 'Não Contactar (RGPD)') {
         console.log(
-          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=existing_active_lead; clinic=${resolvedClinicId}`
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=lead_opt_out; clinic=${resolvedClinicId}`
+        );
+        continue;
+      }
+
+      if (existingLead && !isNewConversation) {
+        const isPending =
+          existingLead.status === 'Aguarda Seguimento' ||
+          existingLead.status === 'Novo Interesse';
+        console.log(
+          `[WhatsApp Lead Sync] skipped thread=${threadRow.phone} reason=${isPending ? 'existing_lead' : 'not_new_conversation'}; clinic=${resolvedClinicId}`
         );
         continue;
       }
@@ -1028,18 +1051,32 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
       );
 
       const today = new Date().toISOString().slice(0, 10);
-      const lead: Lead = {
-        id: `lead-wa-${resolvedClinicId}-${phoneSuffix}`,
-        name: extractThreadClientName(recentThread, threadRow.phone),
-        contact: `+${phone}`,
-        source: 'WhatsApp',
+      const lead: Lead & { lastContactAt: string } = {
+        ...(existingLead ?? {}),
+        id: existingLead?.id ?? `lead-wa-${resolvedClinicId}-${phoneSuffix}`,
+        name: existingLead?.name || extractThreadClientName(recentThread, threadRow.phone),
+        contact: existingLead?.contact ?? `+${phone}`,
+        source: existingLead?.source ?? 'WhatsApp',
         serviceOfInterest: serviceMatch?.name ||
           (intentMatch ? allUserText.trim().slice(0, 120) : 'Informações gerais'),
         lastContactDate: today,
+        lastContactAt: new Date().toISOString(),
         notes: `Lead recuperado automaticamente de conversa WhatsApp abandonada há mais de 12 horas.\nResumo: ${allUserText.trim().slice(0, 500)}`,
         status: intentMatch ? 'Aguarda Seguimento' : 'Novo Interesse',
         rgpdOptOut: false,
       };
+
+      if (matchingLeadRow) {
+        await query(
+          'UPDATE leads SET payload = $1 WHERE id = $2 AND clinic_id = $3',
+          [serializeJsonParam(lead), lead.id, resolvedClinicId]
+        );
+        updated += 1;
+        console.log(
+          `[WhatsApp Lead Sync] updated lead=${lead.id} clinic=${resolvedClinicId}`
+        );
+        continue;
+      }
 
       const inserted = await query<{ id: string }>(
         `INSERT INTO leads (id, clinic_id, payload) VALUES ($1, $2, $3)
@@ -1061,7 +1098,7 @@ export async function syncAbandonedWhatsAppThreadsToLeads(
     return created;
   } finally {
     console.log(
-      `[WhatsApp Lead Sync] scope=${clinicId ?? 'all'}; threads found=${found}; leads created=${created}`
+      `[WhatsApp Lead Sync] scope=${clinicId ?? 'all'}; threads found=${found}; leads created=${created}; leads updated=${updated}`
     );
   }
 }

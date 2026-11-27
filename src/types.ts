@@ -103,6 +103,7 @@ export interface Lead {
   source: LeadSource;
   serviceOfInterest: string;
   lastContactDate: string; // YYYY-MM-DD
+  lastContactAt?: string;
   notes: string;
   status: LeadStatus;
   rgpdOptOut: boolean;
