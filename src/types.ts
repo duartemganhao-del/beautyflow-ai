@@ -66,6 +66,26 @@ export interface ClinicProfile {
   whatsappDisplayNumber?: string;
   whatsappPhoneNumberId?: string;
   whatsappActive?: boolean;
+  /** Link .ics da agenda atual da clínica (leitura de horários ocupados). */
+  externalIcsUrl?: string;
+  /** ID do Google Calendar / Gmail onde as marcações confirmadas são gravadas. */
+  googleCalendarId?: string;
+  /** Token do link .ics de saída do BeautyFlow (gerado pelo servidor; só leitura). */
+  calendarFeedToken?: string;
+}
+
+/** Intervalo ocupado lido de uma agenda externa (.ics). Datas em ISO 8601 (UTC). */
+export interface ExternalBusySlot {
+  start: string;
+  end: string;
+  summary: string;
+}
+
+export interface CalendarSyncStatus {
+  /** GOOGLE_SERVICE_ACCOUNT_JSON está definido e é válido no servidor. */
+  googleWriteConfigured: boolean;
+  /** E-mail da Service Account com quem a agenda da clínica tem de ser partilhada. */
+  serviceAccountEmail?: string;
 }
 
 export type AppointmentStatus = 'Pendente' | 'Confirmado' | 'Concluído' | 'Cancelado';
@@ -85,6 +105,8 @@ export interface Appointment {
   status: AppointmentStatus;
   notes?: string;
   createdAt: string;
+  /** ID do evento criado na Google Agenda da clínica (evita duplicados). */
+  externalEventId?: string;
 }
 
 export type LeadStatus =
@@ -235,6 +257,7 @@ export interface BootstrapResponse {
   checklist: WhatsAppChecklistItem[];
   alerts: StaffAlert[];
   geminiConfigured: boolean;
+  calendarSync?: CalendarSyncStatus;
 }
 
 export interface ChatApiRequest {

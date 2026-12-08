@@ -189,6 +189,7 @@ export async function updateBookingStatusServer(
 ): Promise<{
   appointment?: Appointment;
   whatsapp?: { sent: boolean; warning?: string; message?: string };
+  calendar?: { status: string; message: string; eventId?: string };
   error?: string;
 }> {
   try {
@@ -203,6 +204,7 @@ export async function updateBookingStatusServer(
     const json = (await res.json()) as {
       appointment?: Appointment;
       whatsapp?: { sent: boolean; warning?: string; message?: string };
+      calendar?: { status: string; message: string; eventId?: string };
       error?: string;
     };
     if (!res.ok) {

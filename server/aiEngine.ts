@@ -20,6 +20,15 @@ import {
   generateLocalFollowupMessage,
 } from '../src/utils/localAiFallback.ts';
 import { validateBookingRequest } from '../src/utils/scheduling.ts';
+import { getExternalBusySlots } from './calendarSync.ts';
+
+/** Janela de leitura da agenda externa a partir da data de referência. */
+const EXTERNAL_AGENDA_LOOKAHEAD_DAYS = 90;
+
+function addDays(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
 
 const GEMINI_MODEL = 'gemini-2.5-flash';
 
@@ -139,6 +148,16 @@ export async function runClinicAiTurn(params: {
     [...messages].reverse().find((m) => m.role === 'user')?.text ?? '';
   const preEscalation = detectClinicalEscalation(lastUserMessage);
   const ai = createAiClient();
+  const agendaStart = /^\d{4}-\d{2}-\d{2}$/.test(referenceDate)
+    ? referenceDate
+    : new Date().toISOString().slice(0, 10);
+  const externalBusySlots = clinic.externalIcsUrl
+    ? await getExternalBusySlots(
+        clinic.externalIcsUrl,
+        agendaStart,
+        addDays(agendaStart, EXTERNAL_AGENDA_LOOKAHEAD_DAYS)
+      )
+    : [];
 
   const finalizeFallback = (reason?: string): RunAiTurnResult => {
     const fb = generateLocalFallbackReply(
@@ -147,7 +166,8 @@ export async function runClinicAiTurn(params: {
       appointments,
       referenceDate,
       reason,
-      params.clientPhone
+      params.clientPhone,
+      externalBusySlots
     );
 
     let createdAppointment: Appointment | undefined;
@@ -201,7 +221,8 @@ export async function runClinicAiTurn(params: {
     const systemInstruction = buildClinicSystemInstruction(
       clinic,
       appointments,
-      referenceDate
+      referenceDate,
+      externalBusySlots
     );
 
     const contents: Content[] = messages.map((m) => ({
@@ -296,7 +317,7 @@ export async function runClinicAiTurn(params: {
             time: args.time ?? '',
             clientName: args.clientName ?? '',
             clientPhone: args.clientPhone || params.clientPhone || '',
-          });
+          }, externalBusySlots);
 
           if (validation.valid && validation.matchedService) {
             createdAppointment = {

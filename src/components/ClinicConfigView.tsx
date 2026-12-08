@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  CalendarSync,
   CheckCircle2,
+  Copy,
   Download,
   Plus,
   Save,
@@ -8,6 +10,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  CalendarSyncStatus,
   ClinicProfile,
   FaqItem,
   ServiceCategory,
@@ -17,8 +20,22 @@ import { DEFAULT_WEEKLY_SCHEDULE } from '../types';
 
 interface ClinicConfigViewProps {
   clinic: ClinicProfile;
+  clinicId?: string;
+  calendarSync?: CalendarSyncStatus;
   isAdmin?: boolean;
   onSaveClinic: (updated: ClinicProfile) => void;
+}
+
+type ConfigSection = 'geral' | 'horarios' | 'servicos' | 'faqs' | 'agenda';
+
+function isValidCalendarLink(value: string): boolean {
+  if (!value.trim()) return true;
+  try {
+    const url = new URL(value.trim().replace(/^webcals?:\/\//i, 'https://'));
+    return url.protocol === 'https:' || url.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 function withDefaultSchedule(clinic: ClinicProfile): ClinicProfile {
@@ -33,15 +50,59 @@ function withDefaultSchedule(clinic: ClinicProfile): ClinicProfile {
 
 export const ClinicConfigView: React.FC<ClinicConfigViewProps> = ({
   clinic,
+  clinicId = '',
+  calendarSync,
   isAdmin = true,
   onSaveClinic,
 }) => {
   const [draft, setDraft] = useState<ClinicProfile>(() => withDefaultSchedule(clinic));
-  const [activeSection, setActiveSection] = useState<
-    'geral' | 'horarios' | 'servicos' | 'faqs'
-  >('geral');
+  const [activeSection, setActiveSection] = useState<ConfigSection>('geral');
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const [calendarError, setCalendarError] = useState<string | null>(null);
+  const [feedCopied, setFeedCopied] = useState(false);
+  const feedInputRef = useRef<HTMLInputElement | null>(null);
+
+  const calendarFeedUrl =
+    clinicId && clinic.calendarFeedToken && typeof window !== 'undefined'
+      ? `${window.location.origin}/api/clinics/${encodeURIComponent(clinicId)}/calendar.ics?token=${encodeURIComponent(clinic.calendarFeedToken)}`
+      : '';
+
+  const handleSaveCalendarSync = (e: React.FormEvent) => {
+    e.preventDefault();
+    const externalIcsUrl = draft.externalIcsUrl?.trim() ?? '';
+    const googleCalendarId = draft.googleCalendarId?.trim() ?? '';
+    if (!isValidCalendarLink(externalIcsUrl)) {
+      setCalendarError('O link .ics tem de começar por https://, http:// ou webcal://.');
+      return;
+    }
+    if (googleCalendarId && /\s/.test(googleCalendarId)) {
+      setCalendarError('O Google Calendar ID não pode conter espaços.');
+      return;
+    }
+    setCalendarError(null);
+    const updated: ClinicProfile = {
+      ...draft,
+      externalIcsUrl: externalIcsUrl || undefined,
+      googleCalendarId: googleCalendarId || undefined,
+    };
+    setDraft(updated);
+    onSaveClinic(updated);
+    setSaveNotice('Sincronização de agenda guardada.');
+    setTimeout(() => setSaveNotice(null), 4000);
+  };
+
+  const handleCopyFeedUrl = async () => {
+    if (!calendarFeedUrl) return;
+    try {
+      await navigator.clipboard.writeText(calendarFeedUrl);
+    } catch {
+      feedInputRef.current?.select();
+      document.execCommand('copy');
+    }
+    setFeedCopied(true);
+    setTimeout(() => setFeedCopied(false), 2500);
+  };
 
   // Add service form state
   const [newSvcName, setNewSvcName] = useState('');
@@ -265,15 +326,14 @@ export const ClinicConfigView: React.FC<ClinicConfigViewProps> = ({
           { id: 'horarios', label: 'Horário Semanal' },
           { id: 'servicos', label: `Serviços e Preços (${draft.services.length})` },
           { id: 'faqs', label: 'FAQs & Encaminhamento' },
+          { id: 'agenda', label: 'Sincronização de Agenda' },
         ].map((tab) => (
           <button
             key={tab.id}
             type="button"
             role="tab"
             aria-selected={activeSection === tab.id}
-            onClick={() =>
-              setActiveSection(tab.id as 'geral' | 'horarios' | 'servicos' | 'faqs')
-            }
+            onClick={() => setActiveSection(tab.id as ConfigSection)}
             className={`rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeSection === tab.id
                 ? 'bg-[#233D33] text-white'
@@ -840,6 +900,128 @@ export const ClinicConfigView: React.FC<ClinicConfigViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Section 5: Calendar sync */}
+      {activeSection === 'agenda' && (
+        <form
+          onSubmit={handleSaveCalendarSync}
+          className="rounded-xl border border-[#E6E2DA] bg-white p-6 space-y-6"
+        >
+          <div className="flex items-start gap-3 border-b border-[#E6E2DA] pb-4">
+            <CalendarSync className="mt-0.5 h-5 w-5 text-[#233D33] shrink-0" aria-hidden="true" />
+            <div>
+              <h3 className="text-base font-semibold text-[#1E2422]">Sincronização de Agenda</h3>
+              <p className="text-xs text-[#5F6662]">
+                O assistente consulta a agenda atual da clínica antes de sugerir horários e grava
+                automaticamente as marcações confirmadas.
+              </p>
+            </div>
+          </div>
+
+          {calendarError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900"
+            >
+              {calendarError}
+            </div>
+          )}
+
+          <div>
+            <label htmlFor="cfg-ics-url" className="block text-xs font-semibold text-[#1E2422]">
+              Link .ics da Agenda Atual (Leitura de ocupação)
+            </label>
+            <input
+              id="cfg-ics-url"
+              type="url"
+              inputMode="url"
+              value={draft.externalIcsUrl ?? ''}
+              onChange={(e) => setDraft({ ...draft, externalIcsUrl: e.target.value })}
+              placeholder="https://calendar.google.com/calendar/ical/…/basic.ics"
+              className="mt-1.5 w-full rounded-lg border border-[#E6E2DA] px-3.5 py-2.5 text-sm font-mono focus:border-[#233D33] focus:outline-none"
+            />
+            <p className="mt-1.5 text-xs text-[#5F6662]">
+              Google Agenda: Definições da agenda → «Endereço secreto no formato iCal». Apple
+              Calendar / Outlook: link de partilha pública (webcal:// também é aceite). Os horários
+              ocupados neste link nunca são sugeridos nem marcados pela IA.
+            </p>
+          </div>
+
+          <div>
+            <label htmlFor="cfg-google-calendar-id" className="block text-xs font-semibold text-[#1E2422]">
+              Google Calendar ID / E-mail (Escrita automática)
+            </label>
+            <input
+              id="cfg-google-calendar-id"
+              type="text"
+              value={draft.googleCalendarId ?? ''}
+              onChange={(e) => setDraft({ ...draft, googleCalendarId: e.target.value })}
+              placeholder="clinica@gmail.com ou …@group.calendar.google.com"
+              className="mt-1.5 w-full rounded-lg border border-[#E6E2DA] px-3.5 py-2.5 text-sm font-mono focus:border-[#233D33] focus:outline-none"
+            />
+            {calendarSync?.serviceAccountEmail ? (
+              <p className="mt-1.5 text-xs text-[#5F6662]">
+                Na Google Agenda, abra Definições da agenda → «Partilhar com pessoas específicas» e
+                adicione{' '}
+                <span className="font-mono font-semibold text-[#1E2422] break-all">
+                  {calendarSync.serviceAccountEmail}
+                </span>{' '}
+                com a permissão «Fazer alterações a eventos». As marcações confirmadas passam a
+                aparecer como «[BeautyFlow] Serviço — Cliente».
+              </p>
+            ) : (
+              <p className="mt-1.5 text-xs text-amber-800">
+                A escrita automática ainda não está ativa no servidor (falta a variável
+                GOOGLE_SERVICE_ACCOUNT_JSON). Pode guardar o ID agora; as marcações começam a ser
+                gravadas quando a Service Account estiver configurada.
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label htmlFor="cfg-feed-url" className="block text-xs font-semibold text-[#1E2422]">
+              Link .ics do BeautyFlow (Subscrever no Apple Calendar / Outlook)
+            </label>
+            <div className="mt-1.5 flex flex-col gap-2 sm:flex-row">
+              <input
+                id="cfg-feed-url"
+                ref={feedInputRef}
+                type="text"
+                readOnly
+                value={calendarFeedUrl || 'O link fica disponível depois de a clínica ser guardada.'}
+                onFocus={(e) => e.currentTarget.select()}
+                className="flex-1 rounded-lg border border-[#E6E2DA] bg-[#FAF8F5] px-3.5 py-2.5 text-xs font-mono text-[#5F6662] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleCopyFeedUrl()}
+                disabled={!calendarFeedUrl}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#233D33] px-3.5 py-2.5 text-xs font-semibold text-[#233D33] hover:bg-[#FAF8F5] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                {feedCopied ? (
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{feedCopied ? 'Link copiado' : 'Copiar Link .ics do BeautyFlow'}</span>
+              </button>
+            </div>
+            <p className="mt-1.5 text-xs text-[#5F6662]">
+              Contém todas as marcações confirmadas, com nome e telemóvel dos clientes. Partilhe-o
+              apenas com a equipa da clínica.
+            </p>
+          </div>
+
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              className="rounded-lg bg-[#233D33] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#1A2F27] cursor-pointer"
+            >
+              Guardar Sincronização
+            </button>
+          </div>
+        </form>
       )}
     </div>
   );

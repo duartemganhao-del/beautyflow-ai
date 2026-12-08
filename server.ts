@@ -16,6 +16,15 @@ import {
   verifySessionToken,
 } from './server/auth.ts';
 import {
+  buildClinicIcsFeed,
+  calendarFeedTokenMatches,
+  type CalendarWriteResult,
+  deleteAppointmentEvent,
+  getCalendarSyncStatus,
+  updateAppointmentEvent,
+  upsertConfirmedAppointmentEvent,
+} from './server/calendarSync.ts';
+import {
   addStaffAlert,
   addTenantAppointment,
   appendWhatsAppAssistantMessage,
@@ -41,6 +50,7 @@ import {
   saveTenantAppointments,
   saveTenantChecklist,
   saveTenantLeads,
+  setAppointmentExternalEventId,
   syncAbandonedWhatsAppThreadsToLeads,
   type StoredUser,
   tenantExists,
@@ -161,7 +171,92 @@ async function buildBootstrapPayload(
     alerts: user ? tenant.alerts : [],
     geminiConfigured:
       user?.role === 'admin' ? Boolean(getServerGeminiApiKey()) : false,
+    calendarSync: user ? getCalendarSyncStatus() : undefined,
   };
+}
+
+const UNCONFIRMED_STATUSES = new Set<AppointmentStatus>(['Pendente', 'Cancelado']);
+
+/**
+ * Reflete na Google Agenda da clínica a mudança de estado de uma marcação: cria o evento
+ * quando passa a Confirmado e apaga-o quando volta a Pendente ou é cancelada. Atualiza
+ * `appointment.externalEventId` (no objeto e na base de dados). Nunca lança erro.
+ */
+async function syncAppointmentStatusToGoogle(
+  clinicId: string,
+  clinic: ClinicProfile,
+  appointment: Appointment
+): Promise<CalendarWriteResult | undefined> {
+  try {
+    if (appointment.status === 'Confirmado' && !appointment.externalEventId) {
+      const result = await upsertConfirmedAppointmentEvent(clinicId, clinic, appointment);
+      if (result.eventId && (result.status === 'created' || result.status === 'updated')) {
+        await setAppointmentExternalEventId(clinicId, appointment.id, result.eventId);
+        appointment.externalEventId = result.eventId;
+      }
+      return result;
+    }
+    if (UNCONFIRMED_STATUSES.has(appointment.status) && appointment.externalEventId) {
+      const result = await deleteAppointmentEvent(clinic, appointment);
+      if (result.status === 'deleted') {
+        await setAppointmentExternalEventId(clinicId, appointment.id, null);
+        delete appointment.externalEventId;
+      }
+      return result;
+    }
+  } catch (error) {
+    console.error(`[Calendar Sync] Erro ao sincronizar marcação ${appointment.id}:`, error);
+    return { status: 'error', message: 'Erro interno ao sincronizar com a Google Agenda.' };
+  }
+  return undefined;
+}
+
+function calendarFieldsChanged(previous: Appointment, next: Appointment): boolean {
+  return (
+    previous.date !== next.date ||
+    previous.time !== next.time ||
+    previous.durationMinutes !== next.durationMinutes ||
+    previous.serviceName !== next.serviceName ||
+    previous.clientName !== next.clientName ||
+    previous.clientPhone !== next.clientPhone ||
+    (previous.notes ?? '') !== (next.notes ?? '')
+  );
+}
+
+/**
+ * Compara a lista gravada pelo painel com a anterior e propaga para a Google Agenda:
+ * novas confirmações (ex.: marcação manual criada já como Confirmado), cancelamentos,
+ * remoções e alterações de data/hora em marcações já sincronizadas.
+ */
+async function syncAppointmentListToGoogle(
+  clinicId: string,
+  clinic: ClinicProfile,
+  previous: Appointment[],
+  next: Appointment[]
+): Promise<void> {
+  const previousById = new Map(previous.map((appointment) => [appointment.id, appointment]));
+  const nextIds = new Set(next.map((appointment) => appointment.id));
+
+  for (const removed of previous) {
+    if (!nextIds.has(removed.id) && removed.externalEventId) {
+      await deleteAppointmentEvent(clinic, removed);
+    }
+  }
+
+  for (const appointment of next) {
+    const before = previousById.get(appointment.id);
+    const becameConfirmed =
+      appointment.status === 'Confirmado' && before?.status !== 'Confirmado';
+    if (becameConfirmed || UNCONFIRMED_STATUSES.has(appointment.status)) {
+      await syncAppointmentStatusToGoogle(clinicId, clinic, appointment);
+    } else if (
+      appointment.externalEventId &&
+      before &&
+      calendarFieldsChanged(before, appointment)
+    ) {
+      await updateAppointmentEvent(clinic, appointment);
+    }
+  }
 }
 
 async function sendMetaWhatsAppText(params: {
@@ -575,6 +670,27 @@ async function startServer() {
     res.json(await buildBootstrapPayload(ctx.user, clinicId));
   });
 
+  // --- Public calendar feed (.ics) for Apple Calendar / Outlook / Google subscriptions ---
+  app.get('/api/clinics/:id/calendar.ics', async (req, res) => {
+    try {
+      const tenant = await getTenant(req.params.id);
+      if (
+        !tenant.id ||
+        !calendarFeedTokenMatches(tenant.clinic.calendarFeedToken, req.query.token)
+      ) {
+        res.status(404).type('text/plain').send('Agenda não encontrada.');
+        return;
+      }
+      res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+      res.setHeader('Content-Disposition', `inline; filename="beautyflow-${tenant.id}.ics"`);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(buildClinicIcsFeed(tenant.id, tenant.clinic, tenant.appointments));
+    } catch (error) {
+      console.error('[Calendar Sync] Erro ao gerar feed .ics:', error);
+      res.status(500).type('text/plain').send('Erro ao gerar a agenda.');
+    }
+  });
+
   // --- Admin Platform Endpoints ---
   app.get('/api/admin/clinics', async (req, res) => {
     const ctx = await resolveSessionContext(req);
@@ -676,11 +792,27 @@ async function startServer() {
       res.status(400).json({ error: 'Lista de marcações inválida.' });
       return;
     }
-    const normalizedAppointments = appointments.map((appointment) => ({
-      ...appointment,
-      clientPhone: normalizeInternationalPhone(appointment.clientPhone),
-    }));
+    const tenant = await getTenant(ctx.activeClinicId);
+    const previousById = new Map(
+      tenant.appointments.map((appointment) => [appointment.id, appointment])
+    );
+    const normalizedAppointments: Appointment[] = appointments.map((appointment) => {
+      // O externalEventId é gerido pelo servidor: a cópia do painel pode estar desatualizada.
+      const { externalEventId: _clientEventId, ...rest } = appointment;
+      const storedEventId = previousById.get(appointment.id)?.externalEventId;
+      return {
+        ...rest,
+        clientPhone: normalizeInternationalPhone(appointment.clientPhone),
+        ...(storedEventId ? { externalEventId: storedEventId } : {}),
+      };
+    });
     await saveTenantAppointments(ctx.activeClinicId, normalizedAppointments);
+    await syncAppointmentListToGoogle(
+      ctx.activeClinicId,
+      tenant.clinic,
+      tenant.appointments,
+      normalizedAppointments
+    );
     res.json({ ok: true });
   });
 
@@ -724,10 +856,17 @@ async function startServer() {
       await markLeadConvertedByPhone(ctx.activeClinicId, updatedAppointment.clientPhone);
     }
 
+    const calendar = await syncAppointmentStatusToGoogle(
+      ctx.activeClinicId,
+      tenant.clinic,
+      updatedAppointment
+    );
+
     if (status !== 'Confirmado' && status !== 'Cancelado') {
       res.json({
         ok: true,
         appointment: updatedAppointment,
+        calendar,
         whatsapp: { sent: false, warning: 'Estado atualizado sem envio de WhatsApp.' },
       });
       return;
@@ -761,6 +900,7 @@ async function startServer() {
       res.json({
         ok: true,
         appointment: updatedAppointment,
+        calendar,
         whatsapp: { sent: false, warning },
       });
       return;
@@ -829,6 +969,7 @@ async function startServer() {
       res.json({
         ok: true,
         appointment: updatedAppointment,
+        calendar,
         whatsapp: {
           sent: true,
           templateUsed,
@@ -861,6 +1002,7 @@ async function startServer() {
     res.json({
       ok: true,
       appointment: updatedAppointment,
+      calendar,
       whatsapp: { sent: false, warning: deliveryError },
     });
   });

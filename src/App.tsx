@@ -40,6 +40,7 @@ import type {
   AppointmentStatus,
   AuthUserPublic,
   BootstrapResponse,
+  CalendarSyncStatus,
   ClinicProfile,
   ClinicSummary,
   Lead,
@@ -98,6 +99,9 @@ export default function App() {
   const [alerts, setAlerts] = useState<StaffAlert[]>([]);
 
   const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const [calendarSync, setCalendarSync] = useState<CalendarSyncStatus>({
+    googleWriteConfigured: false,
+  });
   const [showAlertsDrawer, setShowAlertsDrawer] = useState(false);
   const [showNewClinicModal, setShowNewClinicModal] = useState(false);
   const [showAccountModal, setShowAccountModal] = useState(false);
@@ -153,6 +157,7 @@ export default function App() {
       });
     }
     setGeminiConfigured(Boolean(data.geminiConfigured));
+    setCalendarSync(data.calendarSync ?? { googleWriteConfigured: false });
   };
 
   useEffect(() => {
@@ -236,14 +241,19 @@ export default function App() {
         )
       );
     }
+    const whatsappText = result.whatsapp?.sent
+      ? result.whatsapp.message ||
+        (status === 'Confirmado'
+          ? 'Marcação confirmada e mensagem enviada por WhatsApp'
+          : 'Marcação cancelada e mensagem enviada por WhatsApp')
+      : result.whatsapp?.warning || 'Estado atualizado.';
+    const calendarError =
+      result.calendar?.status === 'error'
+        ? ` Google Agenda: ${result.calendar.message}`
+        : '';
     setStatusNotification({
-      text: result.whatsapp?.sent
-        ? result.whatsapp.message ||
-          (status === 'Confirmado'
-            ? 'Marcação confirmada e mensagem enviada por WhatsApp'
-            : 'Marcação cancelada e mensagem enviada por WhatsApp')
-        : result.whatsapp?.warning || 'Estado atualizado.',
-      tone: result.whatsapp?.sent ? 'success' : 'warning',
+      text: `${whatsappText}${calendarError}`,
+      tone: result.whatsapp?.sent && !calendarError ? 'success' : 'warning',
     });
   };
 
@@ -680,6 +690,8 @@ export default function App() {
           {activeTab === 'configuracao' && (
             <ClinicConfigView
               clinic={clinic}
+              clinicId={activeClinicId}
+              calendarSync={calendarSync}
               isAdmin={isAdmin}
               onSaveClinic={handleSaveClinic}
             />

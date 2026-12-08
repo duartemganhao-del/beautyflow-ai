@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import { DEFAULT_APPOINTMENTS, DEFAULT_CLINIC } from '../data/defaultClinic.ts';
 import {
   calculateMetaCostEstimate,
+  findExternalBusyConflict,
+  formatUtcAsClinicLocal,
   hasAppointmentConflict,
   isWithinClinicHours,
   resolveUpcomingWeekdayDate,
   validateBookingRequest,
+  zonedLocalToUtcMs,
 } from './scheduling.ts';
 
 test('isWithinClinicHours allows valid weekday slot within 09:00-19:30', () => {
@@ -87,4 +90,55 @@ test('calculateMetaCostEstimate applies 1000 free monthly service quota', () => 
   assert.equal(overQuota.serviceCostEur, 6);
   assert.equal(overQuota.followUpCostEur, 5.5);
   assert.equal(overQuota.totalEstimatedCostEur, 11.5);
+});
+
+test('zonedLocalToUtcMs converts Lisbon local time across winter and summer time', () => {
+  // Inverno: Lisboa = UTC+0
+  assert.equal(
+    new Date(zonedLocalToUtcMs('2026-11-20', '15:00')!).toISOString(),
+    '2026-11-20T15:00:00.000Z'
+  );
+  // Verão: Lisboa = UTC+1
+  assert.equal(
+    new Date(zonedLocalToUtcMs('2026-07-10', '15:00')!).toISOString(),
+    '2026-07-10T14:00:00.000Z'
+  );
+  assert.deepEqual(formatUtcAsClinicLocal(Date.parse('2026-07-10T14:00:00.000Z')), {
+    date: '2026-07-10',
+    time: '15:00',
+  });
+  assert.equal(zonedLocalToUtcMs('2026-13-40', '15:00'), null);
+});
+
+test('findExternalBusyConflict detects overlap using the service duration', () => {
+  const busy = [
+    { start: '2026-11-20T15:30:00.000Z', end: '2026-11-20T16:00:00.000Z', summary: 'Reunião' },
+  ];
+  assert.ok(findExternalBusyConflict(busy, '2026-11-20', '15:00', 60));
+  assert.equal(findExternalBusyConflict(busy, '2026-11-20', '15:00', 30), undefined);
+  assert.equal(findExternalBusyConflict(busy, '2026-11-20', '16:00', 60), undefined);
+  assert.equal(findExternalBusyConflict(undefined, '2026-11-20', '15:00', 60), undefined);
+});
+
+test('validateBookingRequest rejects slots busy in the external agenda without leaking the title', () => {
+  const busy = [
+    { start: '2026-11-20T15:30:00.000Z', end: '2026-11-20T16:00:00.000Z', summary: 'Consulta Sra. X' },
+  ];
+  const input = {
+    serviceName: 'Drenagem Linfática Manual',
+    date: '2026-11-20',
+    time: '15:00',
+    clientName: 'Beatriz Gomes',
+    clientPhone: '+351 911 222 333',
+  };
+  const rejected = validateBookingRequest(DEFAULT_CLINIC, DEFAULT_APPOINTMENTS, input, busy);
+  assert.equal(rejected.valid, false);
+  assert.match(rejected.error ?? '', /entre as 15:30 e as 16:00/);
+  assert.doesNotMatch(rejected.error ?? '', /Sra\. X/);
+
+  const accepted = validateBookingRequest(DEFAULT_CLINIC, DEFAULT_APPOINTMENTS, {
+    ...input,
+    time: '16:00',
+  }, busy);
+  assert.equal(accepted.valid, true);
 });

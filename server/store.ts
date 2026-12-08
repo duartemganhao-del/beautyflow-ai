@@ -12,6 +12,7 @@ import type {
 } from '../src/types.ts';
 import { DEFAULT_WEEKLY_SCHEDULE } from '../src/types.ts';
 import { hashPassword } from './auth.ts';
+import { generateCalendarFeedToken } from './calendarSync.ts';
 
 export const ADMIN_USER_ID = 'user-platform-admin';
 
@@ -304,7 +305,31 @@ function newClinicProfile(
     email: email.trim(),
     address: address.trim(),
     whatsappDisplayNumber: phone.trim(),
+    calendarFeedToken: generateCalendarFeedToken(),
   };
+}
+
+/**
+ * Garante que a clínica tem um token para o link .ics de saída. Clínicas criadas antes desta
+ * funcionalidade recebem um token na primeira leitura; o UPDATE condicional evita que dois
+ * pedidos em simultâneo gravem tokens diferentes.
+ */
+async function ensureCalendarFeedToken(clinicId: string, profile: ClinicProfile): Promise<ClinicProfile> {
+  if (profile.calendarFeedToken) return profile;
+  const updated = await query<{ token: string | null }>(
+    `UPDATE clinics
+     SET profile = jsonb_set(profile, '{calendarFeedToken}', to_jsonb($1::text))
+     WHERE id = $2 AND COALESCE(profile->>'calendarFeedToken', '') = ''
+     RETURNING profile->>'calendarFeedToken' AS token`,
+    [generateCalendarFeedToken(), clinicId]
+  );
+  const token =
+    updated[0]?.token ??
+    (await query<{ token: string | null }>(
+      `SELECT profile->>'calendarFeedToken' AS token FROM clinics WHERE id = $1`,
+      [clinicId]
+    ))[0]?.token;
+  return token ? { ...profile, calendarFeedToken: token } : profile;
 }
 
 export async function registerClinicAccount(input: {
@@ -400,10 +425,14 @@ async function getTenantRows(clinicId: string): Promise<ClinicTenantRecord | nul
     query<{ payload: StaffAlert }>('SELECT payload FROM alerts WHERE clinic_id = $1 ORDER BY created_at DESC LIMIT 50', [clinicId]),
     query<{ phone: string; payload: WhatsAppThreadMessage[] }>('SELECT phone, payload FROM whatsapp_threads WHERE clinic_id = $1', [clinicId]),
   ]);
+  const profile = await ensureCalendarFeedToken(
+    clinic.id,
+    normalizeClinicProfile(parseJsonValue<ClinicProfile>(clinic.profile, EMPTY_CLINIC))
+  );
   return {
     id: clinic.id,
     ownerEmail: clinic.owner_email ?? undefined,
-    clinic: normalizeClinicProfile(parseJsonValue<ClinicProfile>(clinic.profile, EMPTY_CLINIC)),
+    clinic: profile,
     appointments: appointments.map((row) =>
       parseJsonValue<Appointment>(row.payload, {} as Appointment)
     ).filter((appointment) => Boolean(appointment?.id)),
@@ -544,6 +573,10 @@ export async function updateTenantClinic(
     next.whatsappPhoneNumberId = tenant.clinic.whatsappPhoneNumberId;
     next.whatsappActive = tenant.clinic.whatsappActive;
   }
+  // O token do feed .ics é gerido apenas pelo servidor.
+  next.calendarFeedToken = tenant.clinic.calendarFeedToken;
+  next.externalIcsUrl = clinic.externalIcsUrl?.trim() || undefined;
+  next.googleCalendarId = clinic.googleCalendarId?.trim() || undefined;
   await query('UPDATE clinics SET profile = $1 WHERE id = $2', [serializeJsonParam(next), clinicId]);
   return { ...tenant, clinic: next };
 }
@@ -599,6 +632,28 @@ export async function addTenantAppointment(
      SET payload = EXCLUDED.payload,
          created_at = COALESCE(appointments.created_at, EXCLUDED.created_at)`,
     [normalized.id, clinicId, serializeJsonParam(normalized), createdAt]
+  );
+}
+
+/** Grava (ou remove, com `null`) o ID do evento externo de uma marcação. */
+export async function setAppointmentExternalEventId(
+  clinicId: string,
+  appointmentId: string,
+  externalEventId: string | null
+): Promise<void> {
+  if (externalEventId) {
+    await query(
+      `UPDATE appointments
+       SET payload = jsonb_set(payload, '{externalEventId}', to_jsonb($1::text))
+       WHERE id = $2 AND clinic_id = $3`,
+      [externalEventId, appointmentId, clinicId]
+    );
+    return;
+  }
+  await query(
+    `UPDATE appointments SET payload = payload - 'externalEventId'
+     WHERE id = $1 AND clinic_id = $2`,
+    [appointmentId, clinicId]
   );
 }
 

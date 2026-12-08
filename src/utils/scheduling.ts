@@ -2,8 +2,115 @@ import type {
   Appointment,
   ClinicProfile,
   DayKey,
+  ExternalBusySlot,
   ServiceItem,
 } from '../types.ts';
+
+export const CLINIC_TIME_ZONE = 'Europe/Lisbon';
+
+const zonedFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function zonedFormatter(timeZone: string): Intl.DateTimeFormat {
+  let formatter = zonedFormatterCache.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    zonedFormatterCache.set(timeZone, formatter);
+  }
+  return formatter;
+}
+
+/** Componentes de data/hora de um instante UTC vistos num fuso horário. */
+export function getZonedParts(
+  utcMs: number,
+  timeZone = CLINIC_TIME_ZONE
+): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const parts: Record<string, number> = {};
+  for (const part of zonedFormatter(timeZone).formatToParts(new Date(utcMs))) {
+    if (part.type !== 'literal') parts[part.type] = Number(part.value);
+  }
+  return {
+    year: parts.year,
+    month: parts.month,
+    day: parts.day,
+    hour: parts.hour,
+    minute: parts.minute,
+    second: parts.second,
+  };
+}
+
+function timeZoneOffsetMs(utcMs: number, timeZone: string): number {
+  const p = getZonedParts(utcMs, timeZone);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  return asUtc - Math.floor(utcMs / 1000) * 1000;
+}
+
+/**
+ * Converte uma data (AAAA-MM-DD) e hora (HH:MM) locais da clínica no instante UTC correspondente.
+ */
+export function zonedLocalToUtcMs(
+  dateStr: string,
+  timeStr = '00:00',
+  timeZone = CLINIC_TIME_ZONE
+): number | null {
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  const minutes = parseTimeToMinutes(timeStr);
+  if (!dateMatch || minutes === null || !getDayKeyFromDate(dateStr)) return null;
+  const guess = Date.UTC(
+    Number(dateMatch[1]),
+    Number(dateMatch[2]) - 1,
+    Number(dateMatch[3]),
+    Math.floor(minutes / 60),
+    minutes % 60
+  );
+  const firstOffset = timeZoneOffsetMs(guess, timeZone);
+  let utc = guess - firstOffset;
+  const secondOffset = timeZoneOffsetMs(utc, timeZone);
+  if (secondOffset !== firstOffset) utc = guess - secondOffset;
+  return utc;
+}
+
+/** Formata um instante UTC como "AAAA-MM-DD HH:MM" no fuso da clínica. */
+export function formatUtcAsClinicLocal(
+  utcMs: number,
+  timeZone = CLINIC_TIME_ZONE
+): { date: string; time: string } {
+  const p = getZonedParts(utcMs, timeZone);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    date: `${p.year}-${pad(p.month)}-${pad(p.day)}`,
+    time: `${pad(p.hour)}:${pad(p.minute)}`,
+  };
+}
+
+/**
+ * Devolve o primeiro intervalo ocupado da agenda externa que se sobrepõe ao horário pedido.
+ */
+export function findExternalBusyConflict(
+  busySlots: ExternalBusySlot[] | undefined,
+  dateStr: string,
+  timeStr: string,
+  durationMinutes: number
+): ExternalBusySlot | undefined {
+  if (!busySlots || busySlots.length === 0) return undefined;
+  const start = zonedLocalToUtcMs(dateStr, timeStr);
+  if (start === null) return undefined;
+  const end = start + Math.max(1, durationMinutes || 60) * 60_000;
+  return busySlots.find((slot) => {
+    const slotStart = Date.parse(slot.start);
+    const slotEnd = Date.parse(slot.end);
+    if (!Number.isFinite(slotStart) || !Number.isFinite(slotEnd)) return false;
+    return start < slotEnd && end > slotStart;
+  });
+}
 
 const JS_DAY_TO_KEY: DayKey[] = [
   'domingo',
@@ -206,7 +313,8 @@ export interface BookingValidationInput {
 export function validateBookingRequest(
   clinic: ClinicProfile,
   appointments: Appointment[],
-  input: BookingValidationInput
+  input: BookingValidationInput,
+  externalBusySlots?: ExternalBusySlot[]
 ): {
   valid: boolean;
   error?: string;
@@ -259,6 +367,26 @@ export function validateBookingRequest(
     return {
       valid: false,
       error: `Já existe uma marcação (${conflict.status}) para ${matchedService.name} no dia ${input.date} às ${conflict.time}. Por favor, escolha outro horário.`,
+      matchedService,
+    };
+  }
+
+  const externalConflict = findExternalBusyConflict(
+    externalBusySlots,
+    input.date,
+    input.time,
+    matchedService.durationMinutes
+  );
+  if (externalConflict) {
+    const from = formatUtcAsClinicLocal(Date.parse(externalConflict.start));
+    const to = formatUtcAsClinicLocal(Date.parse(externalConflict.end));
+    const range =
+      from.date === input.date && to.date === input.date
+        ? `entre as ${from.time} e as ${to.time}`
+        : 'nesse período';
+    return {
+      valid: false,
+      error: `A agenda da clínica já está ocupada no dia ${input.date} ${range}. Por favor, escolha outro horário.`,
       matchedService,
     };
   }

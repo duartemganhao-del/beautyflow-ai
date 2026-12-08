@@ -3,10 +3,12 @@ import type {
   Appointment,
   ChatApiResponse,
   ClinicProfile,
+  ExternalBusySlot,
   Lead,
 } from '../types.ts';
 import {
   findMatchingService,
+  formatUtcAsClinicLocal,
   normalizeText,
   resolveUpcomingWeekdayDate,
   validateBookingRequest,
@@ -60,7 +62,8 @@ export function detectClinicalEscalation(text: string): EscalationCheck {
 export function buildClinicSystemInstruction(
   clinic: ClinicProfile,
   appointments: Appointment[],
-  referenceDate = '2026-11-17'
+  referenceDate = '2026-11-17',
+  externalBusySlots: ExternalBusySlot[] = []
 ): string {
   const scheduleSummary = clinic.schedule
     .map((d) =>
@@ -86,6 +89,18 @@ export function buildClinicSystemInstruction(
   const activeBookings = appointments
     .filter((a) => a.status !== 'Cancelado')
     .map((a) => `- ${a.date} às ${a.time} | ${a.serviceName} (${a.status})`)
+    .join('\n');
+
+  // Os títulos dos eventos externos nunca são enviados ao modelo: podem conter dados de terceiros.
+  const externalBusySummary = externalBusySlots
+    .slice(0, 200)
+    .map((slot) => {
+      const from = formatUtcAsClinicLocal(Date.parse(slot.start));
+      const to = formatUtcAsClinicLocal(Date.parse(slot.end));
+      return from.date === to.date
+        ? `- ${from.date} das ${from.time} às ${to.time} | Ocupado`
+        : `- ${from.date} ${from.time} até ${to.date} ${to.time} | Ocupado`;
+    })
     .join('\n');
 
   const escalationList = clinic.escalationRules.map((r) => `- ${r}`).join('\n');
@@ -136,7 +151,11 @@ REGRAS DE ENCAMINHAMENTO PARA HUMANO:
 ${escalationList}
 
 MARCAÇÕES ATUAIS NA AGENDA (para evitar sobreposições):
-${activeBookings || 'Nenhuma marcação registada.'}`;
+${activeBookings || 'Nenhuma marcação registada.'}
+
+HORÁRIOS OCUPADOS NA AGENDA EXTERNA DA CLÍNICA (hora de Lisboa):
+${externalBusySummary || 'Nenhum horário ocupado registado.'}
+NUNCA sugiras nem tentes marcar um horário que se sobreponha a estes intervalos ocupados (tendo em conta a duração do serviço). Não reveles ao cliente o motivo da ocupação; diz apenas que o horário não está disponível e sugere alternativas livres.`;
 }
 
 function extractTimeFromText(text: string): string | null {
@@ -223,7 +242,8 @@ export function generateLocalFallbackReply(
   appointments: Appointment[],
   referenceDate = '2026-11-17',
   fallbackReason?: string,
-  clientPhone?: string
+  clientPhone?: string,
+  externalBusySlots: ExternalBusySlot[] = []
 ): ChatApiResponse {
   const userMessages = messages.filter((m) => m.role === 'user');
   const lastUserMsg = userMessages[userMessages.length - 1]?.text ?? '';
@@ -493,7 +513,7 @@ export function generateLocalFallbackReply(
       time: collectedTime,
       clientName: collectedClientName || 'Cliente Provisório',
       clientPhone: collectedClientPhone || '910000000',
-    });
+    }, externalBusySlots);
 
     if (!provisionalValidation.valid) {
       return {
